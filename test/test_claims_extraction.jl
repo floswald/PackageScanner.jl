@@ -74,14 +74,27 @@ end
     using PackageScanner
     using JSON
     schema = JSON.parse(PackageScanner.CLAIMS_JSON_SCHEMA)
-    @test Set(keys(schema["properties"])) == Set(["data_sources", "data_processing_steps", "tables", "figures"])
+    @test Set(keys(schema["properties"])) ==
+          Set(["data_sources", "data_processing_steps", "tables", "figures", "descriptive_stats"])
 
     table_props = schema["properties"]["tables"]["items"]["properties"]
     @test haskey(table_props, "controls")
     @test haskey(table_props, "key_regressors")
+    @test table_props["n"]["type"] == ["integer", "null"]
 
     dps_props = schema["properties"]["data_processing_steps"]["items"]["properties"]
     @test Set(keys(dps_props)) == Set(["description", "variables_involved"])
+end
+
+@testitem "CLAIMS_JSON_SCHEMA - descriptive_stats fields are strings to preserve decimals" begin
+    using PackageScanner
+    using JSON
+    schema = JSON.parse(PackageScanner.CLAIMS_JSON_SCHEMA)
+    ds_props = schema["properties"]["descriptive_stats"]["items"]["properties"]
+    @test Set(keys(ds_props)) == Set(["variable", "subgroup", "n", "mean", "sd", "min", "max"])
+    @test ds_props["mean"]["type"] == ["string", "null"]
+    @test ds_props["sd"]["type"] == ["string", "null"]
+    @test ds_props["n"]["type"] == ["integer", "null"]
 end
 
 @testitem "claude_jpe_config_dir - respects env, falls back to ~/.claude-jpe" begin
