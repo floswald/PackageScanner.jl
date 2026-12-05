@@ -10,6 +10,7 @@ using JSON
 using MAT
 using Pickle
 using PyCall
+using Statistics
 using ZipFile
 
 # Additional dependencies from JPEtools
@@ -22,6 +23,7 @@ using TOML
 # PII Scanning modules
 include("constants.jl")
 include("data-loading.jl")
+include("data_plausibility.jl")
 include("detection.jl")
 include("CodeQualityScanner.jl")
 include("secrets_scan.jl")
