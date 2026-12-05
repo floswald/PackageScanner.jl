@@ -158,3 +158,516 @@ on a fully loaded table (see `load_full_data`), since on a row-capped read
 it would just count accidental duplicates within the truncated sample.
 """
 n_duplicate_rows(data::AbstractDataFrame) = nrow(data) - nrow(unique(data))
+
+"""
+    n_near_duplicate_rows(data::AbstractDataFrame; ignore_cols = String[])
+
+Count of rows that become fully duplicated once `ignore_cols` are dropped --
+the cheap fabrication pattern of copy-pasting a row and only changing an
+id/index column. `ignore_cols` must be supplied explicitly (typically an id
+or row-number column); this function does no column-role inference.
+"""
+function n_near_duplicate_rows(data::AbstractDataFrame; ignore_cols::Vector{String} = String[])
+    keep = setdiff(names(data), ignore_cols)
+    isempty(keep) && return 0
+    subset = data[:, keep]
+    return nrow(subset) - nrow(unique(subset))
+end
+
+# --- GRIM/GRIMMER: internal consistency of reported-statistics text, no --
+# data file needed at all. See claims_extraction.jl's CLAIMS_JSON_SCHEMA --
+# `mean`/`sd` are extracted as strings specifically so the decimal places
+# printed in the paper survive into these checks.
+
+"""
+    decimal_places(s::AbstractString) -> Int
+
+Number of digits after the decimal point in `s` (e.g. `"6.830"` -> 3,
+`"7"` -> 0). Used to recover the precision a paper reported a statistic to,
+which plain `Float64` parsing would discard (`"6.830"` and `"6.83"` parse
+to the same float but imply different GRIM checks).
+"""
+function decimal_places(s::AbstractString)
+    dot = findfirst('.', s)
+    isnothing(dot) && return 0
+    return length(s) - dot
+end
+
+"""
+    grim_consistent(mean_str::AbstractString, n::Integer) -> Union{Bool,Missing}
+
+GRIM (granularity-related inconsistency of means) test: for a reported
+`mean` (as printed, e.g. `"3.75"`) computed over `n` integer-granularity
+observations (test scores, Likert items, counts -- NOT continuous
+measures), check whether any integer sum `S` exists with
+`round(S / n, digits = decimal_places(mean_str)) == mean`. If none does,
+the reported mean cannot have come from `n` integer-valued observations,
+independent of any data file -- this runs on Stage C's extracted
+`descriptive_stats`/table `n` alone.
+
+Returns `missing` if `n <= 0` or `mean_str` doesn't parse as a number.
+"""
+function grim_consistent(mean_str::AbstractString, n::Integer)
+    n <= 0 && return missing
+    reported = tryparse(Float64, mean_str)
+    isnothing(reported) && return missing
+
+    d = decimal_places(mean_str)
+    candidate = reported * n
+    tol = 10.0^(-d) / 2 + 1e-9
+    for s in (floor(candidate), ceil(candidate))
+        predicted = round(s / n, digits = d)
+        isapprox(predicted, reported; atol = tol) && return true
+    end
+    return false
+end
+
+# --- Reported-vs-computed reconciliation (the core Stage E check) --
+
+"""
+    reconcile_n(claimed_n, actual_n; tol_frac = 0.02)
+
+Compare a paper's claimed sample size against the actual row count computed
+from the data file (see `column_summary_stats`). Returns `missing` if
+either side is `missing`/`nothing`; otherwise a `NamedTuple` with
+`claimed_n`, `actual_n`, `abs_diff`, `rel_diff`, and `match`
+(`rel_diff <= tol_frac`). `tol_frac` is provisional -- see plan10.md's
+calibration requirement before using this to auto-flag.
+"""
+function reconcile_n(claimed_n, actual_n; tol_frac::Real = 0.02)
+    (ismissing(claimed_n) || isnothing(claimed_n) || ismissing(actual_n) || isnothing(actual_n)) && return missing
+    diff = abs(claimed_n - actual_n)
+    rel = actual_n == 0 ? (diff == 0 ? 0.0 : Inf) : diff / actual_n
+    return (claimed_n = claimed_n, actual_n = actual_n, abs_diff = diff, rel_diff = rel, match = rel <= tol_frac)
+end
+
+"""
+    reconcile_stat(claimed_str, computed; rel_tol = 0.05)
+
+Compare a paper's reported statistic (as a string, e.g. from
+`descriptive_stats`) against the value computed directly from the data file
+(see `column_summary_stats`). Returns `missing` if `claimed_str` is
+`missing`/`nothing`/unparseable or `computed` is `missing`; otherwise a
+`NamedTuple` with `claimed`, `computed`, `abs_diff`, `rel_diff`, and `match`
+(`rel_diff <= rel_tol`). `rel_tol` is provisional, pending calibration.
+"""
+function reconcile_stat(claimed_str, computed; rel_tol::Real = 0.05)
+    (ismissing(claimed_str) || isnothing(claimed_str) || ismissing(computed)) && return missing
+    claimed = tryparse(Float64, String(claimed_str))
+    isnothing(claimed) && return missing
+
+    diff = abs(claimed - computed)
+    rel = computed == 0 ? (diff == 0 ? 0.0 : Inf) : diff / abs(computed)
+    return (claimed = claimed, computed = computed, abs_diff = diff, rel_diff = rel, match = rel <= rel_tol)
+end
+
+"""
+    reconcile_descriptive_stats(descriptive_stats::Vector, column_stats::Dict; rel_tol = 0.05)
+
+For each Stage C `descriptive_stats` entry with `subgroup === nothing`
+(full-sample rows only -- subgroup rows need a grouping column this
+function does not attempt to infer, see plan10.md's v2 deferral), look up
+a case-insensitively matching column in `column_stats` (from
+`column_summary_stats`) by `variable` name, and reconcile `n`/`mean`/`sd`
+against the ground truth. Entries with no matching column are reported as
+`status = "no_matching_column"`, not silently dropped -- a paper-reported
+variable with no corresponding data column is itself a finding.
+"""
+function reconcile_descriptive_stats(descriptive_stats::Vector, column_stats::Dict; rel_tol::Real = 0.05)
+    results = Vector{Dict{String,Any}}()
+    colnames_lower = Dict(lowercase(k) => k for k in keys(column_stats))
+
+    for ds in descriptive_stats
+        get(ds, "subgroup", nothing) !== nothing && continue
+
+        varname = ds["variable"]
+        match_key = get(colnames_lower, lowercase(varname), nothing)
+        if isnothing(match_key)
+            push!(results, Dict{String,Any}("variable" => varname, "status" => "no_matching_column"))
+            continue
+        end
+
+        cs = column_stats[match_key]
+        push!(results, Dict{String,Any}(
+            "variable" => varname,
+            "status" => "matched_column",
+            "column" => match_key,
+            "n" => reconcile_n(get(ds, "n", missing), get(cs, "n", missing)),
+            "mean" => reconcile_stat(get(ds, "mean", missing), get(cs, "mean", missing); rel_tol = rel_tol),
+            "sd" => reconcile_stat(get(ds, "sd", missing), get(cs, "sd", missing); rel_tol = rel_tol),
+        ))
+    end
+
+    return results
+end
+
+# --- Terminal-digit / rounding-heap analysis --
+
+"""
+    terminal_digit_frequencies(values) -> Vector{Int}
+
+Length-10 vector of counts of the last base-10 digit (`abs(round(Int, v)) % 10`)
+across `values`, index `1` = digit `0` through index `10` = digit `9`.
+Basis for `heaping_index`.
+"""
+function terminal_digit_frequencies(values)
+    counts = zeros(Int, 10)
+    for v in values
+        ismissing(v) && continue
+        d = abs(round(Int, v)) % 10
+        counts[d + 1] += 1
+    end
+    return counts
+end
+
+"""
+    heaping_index(values) -> Union{Float64,Missing}
+
+Excess (or deficit) fraction of `values` whose last digit is `0` or `5`,
+relative to the `0.2` expected under a uniform last digit. Positive means
+over-heaping at round numbers (classic rounding-driven fabrication/recall
+bias); negative means a suspicious *absence* of heaping -- e.g.
+self-reported income that never rounds, which is its own red flag in the
+opposite direction. Returns `missing` if `values` has no non-missing
+entries.
+"""
+function heaping_index(values)
+    counts = terminal_digit_frequencies(values)
+    n = sum(counts)
+    n == 0 && return missing
+    return (counts[1] + counts[6]) / n - 0.2
+end
+
+# --- Goodness-of-fit-too-good test (the Levy-tweet case: not "non-normal", --
+# but implausibly well-fit to normal) --
+
+"""
+    erf_approx(x::Float64) -> Float64
+
+Abramowitz & Stegun 7.1.26 approximation to the error function (max error
+~1.5e-7). No `SpecialFunctions.jl` dependency for a single approximation
+used only internally here.
+"""
+function erf_approx(x::Float64)
+    s = sign(x)
+    x = abs(x)
+    a1, a2, a3, a4, a5 = 0.254829592, -0.284496736, 1.421413741, -1.453152027, 1.061405429
+    p = 0.3275911
+    t = 1.0 / (1.0 + p * x)
+    y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * exp(-x * x)
+    return s * y
+end
+
+"""
+    standard_normal_cdf(z::Float64) -> Float64
+
+`Φ(z)` via `erf_approx`.
+"""
+standard_normal_cdf(z::Float64) = 0.5 * (1.0 + erf_approx(z / sqrt(2.0)))
+
+"""
+    chi_square_cdf_approx(x::Float64, k::Int) -> Float64
+
+Wilson-Hilferty approximation to the chi-square CDF with `k` degrees of
+freedom: `P(X <= x)`. Used to locate `chi_square_gof_normal`'s statistic in
+its null distribution without a `Distributions.jl` dependency.
+"""
+function chi_square_cdf_approx(x::Float64, k::Int)
+    x <= 0 && return 0.0
+    h = (x / k)^(1 / 3)
+    mean_h = 1 - 2 / (9k)
+    sd_h = sqrt(2 / (9k))
+    z = (h - mean_h) / sd_h
+    return standard_normal_cdf(z)
+end
+
+"""
+    chi_square_gof_normal(values; nbins = 10, p_threshold = 0.01)
+
+Chi-square goodness-of-fit test of `values` against a normal distribution
+fit to their own sample mean/sd, using `nbins` equal-width bins spanning
+`[min, max]`. Unlike a conventional GoF test (which flags *rejection* of
+normality), this flags the opposite extreme: a statistic implausibly
+*small* for its degrees of freedom, i.e. a fit too good to be the product
+of genuine sampling variation -- the forensic signature in the motivating
+case (an implausibly clean normal grade distribution), which a "reject
+non-normality" test would never catch, since fabricated-smooth data IS
+normal by construction.
+
+Returns `missing` if there are fewer than 30 non-missing values, the sample
+has zero variance, or any bin's expected count falls below 5 (the standard
+chi-square rule of thumb -- with too few data points the test has no power
+in either direction). Otherwise returns a `NamedTuple` with `statistic`,
+`df`, `p_lower` (`P(X <= statistic)` under the null -- small `p_lower`
+means an implausibly good fit), and `flag` (`p_lower < p_threshold`).
+
+`nbins` and `p_threshold` are provisional defaults; plan10.md calls for
+calibrating this specific check against already-cleared packages before
+relying on `flag` for anything beyond a human pointer.
+"""
+function chi_square_gof_normal(values; nbins::Int = 10, p_threshold::Real = 0.01)
+    vals = collect(skipmissing(values))
+    n = length(vals)
+    n < 30 && return missing
+
+    mu = Statistics.mean(vals)
+    sigma = Statistics.std(vals)
+    sigma == 0 && return missing
+
+    lo, hi = minimum(vals), maximum(vals)
+    lo == hi && return missing
+    edges = range(lo, hi; length = nbins + 1)
+
+    observed = zeros(Int, nbins)
+    for v in vals
+        bin = clamp(searchsortedlast(edges, v), 1, nbins)
+        observed[bin] += 1
+    end
+
+    expected = zeros(Float64, nbins)
+    for i in 1:nbins
+        plo = standard_normal_cdf((edges[i] - mu) / sigma)
+        phi = standard_normal_cdf((edges[i + 1] - mu) / sigma)
+        expected[i] = n * (phi - plo)
+    end
+    any(e -> e < 5, expected) && return missing
+
+    statistic = sum((observed .- expected) .^ 2 ./ expected)
+    df = nbins - 1 - 2  # two estimated params: mean, sd
+    df < 1 && return missing
+
+    p_lower = chi_square_cdf_approx(statistic, df)
+    return (statistic = statistic, df = df, p_lower = p_lower, flag = p_lower < p_threshold)
+end
+
+"""
+    reconcile_table_ns(tables::Vector, file_row_counts::Dict{String,Int}; tol_frac = 0.02)
+
+For each Stage C table spec with a non-`nothing` `n`, find the data file in
+`file_row_counts` (filepath => actual row count, from `load_full_data`
++ `nrow`) whose row count is closest to the claimed `n`, and reconcile
+against it via `reconcile_n`. There is no Stage A/D-style file link used
+here -- deliberately the simplest thing that works without inventing an
+unfounded table-to-file mapping: closest match, reported as such, not
+asserted as the correct file. Tables with `n === nothing` are skipped, not
+reported as a mismatch (nothing claimed, nothing to check).
+"""
+function reconcile_table_ns(tables::Vector, file_row_counts::Dict{String,Int}; tol_frac::Real = 0.02)
+    results = Vector{Dict{String,Any}}()
+    isempty(file_row_counts) && return results
+
+    for t in tables
+        claimed_n = get(t, "n", nothing)
+        isnothing(claimed_n) && continue
+
+        best_file, best_rec = nothing, nothing
+        for (f, actual_n) in file_row_counts
+            rec = reconcile_n(claimed_n, actual_n; tol_frac = tol_frac)
+            ismissing(rec) && continue
+            if isnothing(best_rec) || rec.rel_diff < best_rec.rel_diff
+                best_file, best_rec = f, rec
+            end
+        end
+
+        push!(results, Dict{String,Any}(
+            "table" => get(t, "label", "?"),
+            "closest_file" => best_file,
+            "reconciliation" => best_rec,
+        ))
+    end
+
+    return results
+end
+
+"""
+    data_plausibility_audit(datafiles::Vector{String}, fp::String; claims = nothing, ignore_cols = String[])
+
+Stage E entry point. For each file in `datafiles`: load in full
+(`load_full_data`), compute ground-truth `column_summary_stats`, exact and
+near-duplicate row counts, and per-numeric-column `heaping_index` /
+`chi_square_gof_normal`. If `claims` (Stage C's parsed `structured_output`,
+with `descriptive_stats` and per-table `n`) is given, also reconcile
+reported statistics against these computed ones via
+`reconcile_descriptive_stats` and `reconcile_table_ns`. Writes
+`report-data-plausibility.md` into `fp` (which must already exist) and
+returns the per-file results as a `Dict`.
+
+Files that fail to load (see `load_full_data`) are recorded with
+`status = "load_failed"` and otherwise skipped, not silently dropped.
+`ignore_cols` is forwarded to `n_near_duplicate_rows` for every file alike
+(e.g. a common id-column name) -- per-file column selection is not
+supported here.
+"""
+function data_plausibility_audit(
+    datafiles::Vector{String},
+    fp::String;
+    claims = nothing,
+    ignore_cols::Vector{String} = String[],
+)
+    isdir(fp) || error("execute `classify_files()` first")
+
+    file_results = Dict{String,Dict{String,Any}}()
+    file_row_counts = Dict{String,Int}()
+    all_column_stats = Dict{String,Dict{String,Any}}()
+
+    for df in datafiles
+        data = load_full_data(df)
+        if isnothing(data)
+            file_results[df] = Dict("status" => "load_failed")
+            continue
+        end
+
+        cs = column_summary_stats(data)
+        if isnothing(cs)
+            file_results[df] = Dict("status" => "no_summarizable_columns")
+            continue
+        end
+
+        result = Dict{String,Any}("status" => "ok", "column_stats" => cs)
+
+        if data isa AbstractDataFrame
+            result["n_rows"] = nrow(data)
+            result["n_duplicate_rows"] = n_duplicate_rows(data)
+            result["n_near_duplicate_rows"] = n_near_duplicate_rows(data; ignore_cols = ignore_cols)
+            file_row_counts[df] = nrow(data)
+
+            heaping = Dict{String,Any}()
+            gof = Dict{String,Any}()
+            for (col, stats) in cs
+                stats["mean"] === missing && continue
+                heaping[col] = heaping_index(data[!, col])
+                gof[col] = chi_square_gof_normal(data[!, col])
+            end
+            result["heaping"] = heaping
+            result["gof"] = gof
+        end
+
+        for (col, stats) in cs
+            all_column_stats[col] = stats
+        end
+
+        file_results[df] = result
+    end
+
+    descriptive_reconciliation = Vector{Dict{String,Any}}()
+    table_reconciliation = Vector{Dict{String,Any}}()
+    if !isnothing(claims)
+        descriptive_reconciliation =
+            reconcile_descriptive_stats(get(claims, "descriptive_stats", []), all_column_stats)
+        table_reconciliation = reconcile_table_ns(get(claims, "tables", []), file_row_counts)
+    end
+
+    report = render_data_plausibility_report(file_results, descriptive_reconciliation, table_reconciliation)
+    open(joinpath(fp, "report-data-plausibility.md"), "w") do io
+        write(io, report)
+    end
+
+    return file_results
+end
+
+"""
+    render_data_plausibility_report(file_results, descriptive_reconciliation, table_reconciliation)
+
+Render `report-data-plausibility.md`: a mandatory caveats block (matching
+`crosscheck.jl`/`data_dependency_audit.jl`'s pattern -- every flag below is
+a pointer for human review, never a determination), per-file row/duplicate
+counts, reported-vs-computed N and descriptive-stat reconciliation (when
+Stage C claims were supplied), and per-column heaping/goodness-of-fit
+flags.
+"""
+function render_data_plausibility_report(
+    file_results::Dict,
+    descriptive_reconciliation::Vector,
+    table_reconciliation::Vector,
+)
+    io = IOBuffer()
+    println(io, "### Data Plausibility / Forensic-Statistics Audit\n")
+    println(io, "_Generated on $(Dates.now())_\n")
+    println(io, """
+    **Caveats (read before using this report):**
+    - **Every flag below is a pointer for human review, never a fabrication
+      determination.** Each check below has an innocent explanation as well as
+      a suspicious one; use judgment, do not auto-reject on this report alone.
+    - **Thresholds are provisional, not yet calibrated** against a sample of
+      already-cleared packages (see plan10.md/issue #23). Treat borderline
+      flags especially cautiously until that calibration is done.
+    - **N reconciliation uses a closest-row-count match across all data files**,
+      not a verified file-to-table link -- a "match" here is suggestive, not
+      proof the regression actually used that file.
+    - **The goodness-of-fit-too-good check needs >=30 non-missing values and
+      non-degenerate bins** to run at all; `missing` below means "not checkable
+      with this much data," not "passed."
+    """)
+
+    println(io, "#### Per-File Summary\n")
+    println(io, "| Data file | Rows | Exact duplicates | Near-duplicates |")
+    println(io, "|-----------|------|-------------------|-------------------|")
+    for (f, r) in sort(collect(file_results); by = first)
+        if get(r, "status", "") != "ok"
+            println(io, "| `$f` | - | - | $(r["status"]) |")
+            continue
+        end
+        println(io, "| `$f` | $(get(r, "n_rows", "-")) | $(get(r, "n_duplicate_rows", "-")) | $(get(r, "n_near_duplicate_rows", "-")) |")
+    end
+    println(io)
+
+    println(io, "#### Reported-vs-Computed N (per table)\n")
+    if isempty(table_reconciliation)
+        println(io, "No table-level `n` to reconcile (either no claims supplied, or no table reported `n`).\n")
+    else
+        println(io, "| Table | Claimed N | Closest file | Actual N | Rel. diff | Match |")
+        println(io, "|-------|-----------|--------------|----------|-----------|-------|")
+        for t in table_reconciliation
+            rec = t["reconciliation"]
+            if isnothing(rec)
+                println(io, "| $(t["table"]) | - | - | - | - | no comparable file |")
+            else
+                println(io, "| $(t["table"]) | $(rec.claimed_n) | `$(t["closest_file"])` | $(rec.actual_n) | $(round(rec.rel_diff * 100, digits = 1))% | $(rec.match ? "✅" : "⚠️") |")
+            end
+        end
+        println(io)
+    end
+
+    println(io, "#### Reported-vs-Computed Descriptive Statistics\n")
+    if isempty(descriptive_reconciliation)
+        println(io, "No descriptive statistics to reconcile (either no claims supplied, or the paper reported none).\n")
+    else
+        println(io, "| Variable | Status | N match | Mean match | SD match |")
+        println(io, "|----------|--------|---------|------------|----------|")
+        for d in descriptive_reconciliation
+            if d["status"] == "no_matching_column"
+                println(io, "| $(d["variable"]) | ⚠️ no matching data column | - | - | - |")
+                continue
+            end
+            n_ok = ismissing(d["n"]) ? "-" : (d["n"].match ? "✅" : "⚠️ ($(round(d["n"].rel_diff * 100, digits = 1))%)")
+            mean_ok = ismissing(d["mean"]) ? "-" : (d["mean"].match ? "✅" : "⚠️ ($(round(d["mean"].rel_diff * 100, digits = 1))%)")
+            sd_ok = ismissing(d["sd"]) ? "-" : (d["sd"].match ? "✅" : "⚠️ ($(round(d["sd"].rel_diff * 100, digits = 1))%)")
+            println(io, "| $(d["variable"]) | matched `$(d["column"])` | $n_ok | $mean_ok | $sd_ok |")
+        end
+        println(io)
+    end
+
+    println(io, "#### Terminal-Digit Heaping and Goodness-of-Fit Flags\n")
+    any_flags = false
+    for (f, r) in sort(collect(file_results); by = first)
+        get(r, "status", "") == "ok" || continue
+        for (col, h) in get(r, "heaping", Dict())
+            ismissing(h) && continue
+            if abs(h) > 0.1
+                any_flags = true
+                direction = h > 0 ? "over-heaping at 0/5" : "suspiciously little heaping"
+                println(io, "- `$f` column `$col`: $direction (excess = $(round(h, digits = 3)))")
+            end
+        end
+        for (col, g) in get(r, "gof", Dict())
+            ismissing(g) && continue
+            if g.flag
+                any_flags = true
+                println(io, "- `$f` column `$col`: implausibly good fit to normal (p_lower = $(round(g.p_lower, digits = 4)), df = $(g.df))")
+            end
+        end
+    end
+    any_flags || println(io, "None found.")
+
+    return String(take!(io))
+end
