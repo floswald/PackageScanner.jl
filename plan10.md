@@ -1,4 +1,29 @@
-# Plan: Issue #TBD — Stage E: Data Plausibility / Forensic-Statistics Audit
+# Plan: Issue #23 — Stage E: Data Plausibility / Forensic-Statistics Audit
+
+**Status update (2026-12-06):** v1 items 1-8 are implemented
+(`src/data_plausibility.jl`, `src/claims_extraction.jl`'s schema extension),
+each with unit tests, across four commits on `feat/stage-e-data-plausibility`
+(branched from `feat/claims-crosscheck-helpers`/PR #22, since the schema
+extension needs Stage C to exist first). Two scope notes versus the
+original plan below:
+
+- **GRIM only, not GRIMMER.** `grim_consistent` checks reported-mean
+  consistency against `n`. GRIMMER additionally checks reported SD
+  consistency, which needs the variance formula's parity case analysis and
+  is substantially more involved; deferred, not silently dropped.
+- **Not wired into `precheck_package`.** Stage A/B (`data_dependency_audit`,
+  `readme_structure_audit`) run automatically inside `precheck_package`
+  since they're cheap. Stage E's `load_full_data` is deliberately
+  uncapped/unbounded (see "no size gate" below) and could make every
+  `precheck_package` call unpredictably slow on a large package. Left as
+  an explicit, separately-invoked step (`data_plausibility_audit`) rather
+  than a silent default -- revisit after the calibration pass below.
+
+Still open, deliberately: the calibration pass (threshold tuning against
+already-cleared packages) and the v2 items (Benford, variance-uniformity)
+are not done. All thresholds in the code are named defaults
+(`tol_frac`, `rel_tol`, `p_threshold`), not hardcoded, specifically so that
+pass can tune them without a code change.
 
 ## Motivation
 
