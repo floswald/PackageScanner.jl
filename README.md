@@ -42,6 +42,25 @@ Pkg.add(url="https://github.com/floswald/PackageScanner.jl")
 # In R:
 install.packages(c("rio", "haven"))
 ```
+- Python, via PyCall, with `pymupdf` installed (used for PDF text/image extraction
+  in README parsing, see `src/readme_parser.jl`). This repo pins it with
+  [uv](https://docs.astral.sh/uv/):
+  ```bash
+  uv sync   # creates .venv/ from pyproject.toml / uv.lock
+  ```
+  Then point PyCall at that interpreter and rebuild:
+  ```julia
+  ENV["PYTHON"] = "/path/to/PackageScanner.jl/.venv/bin/python"
+  using Pkg
+  Pkg.build("PyCall")
+  ```
+  Restart any already-running Julia process afterwards — PyCall links the
+  interpreter path in-process at `using` time, so an existing session keeps
+  the old (possibly `pymupdf`-less) one until restarted. If PackageScanner.jl
+  is used alongside another package that also calls PyCall (e.g. JPE.jl),
+  both share the *same* Python interpreter per Julia depot — make sure
+  whichever `.venv` `ENV["PYTHON"]` points to has every dependency both
+  packages need.
 - Optional: `cloc` for code statistics (`brew install cloc` on macOS)
 
 ## Quick Start
