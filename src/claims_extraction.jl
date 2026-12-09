@@ -86,10 +86,20 @@ JSON schema passed to `claude -p --json-schema` to force structured claims
 output: data sources (with access date / URL/DOI if the paper gives one),
 general data processing steps (file loading/merging/cleaning/filtering
 applied before any specific table -- the part Stage D cross-references
-against Stage A's "which code loads which data" findings), and per-table
-specs (estimator, outcome variable, key regressors, controls, fixed effects,
-clustering, sample restriction, data source) plus per-figure descriptions.
+against Stage A's "which code loads which data" findings), per-table specs
+(estimator, outcome variable, key regressors, controls, fixed effects,
+clustering, sample restriction, data source, and now `n` -- the reported
+regression sample size, for Stage E's N reconciliation), per-figure
+descriptions, and `descriptive_stats` -- per-variable rows pulled from the
+paper's summary-statistics table(s) (`n`, `mean`, `sd`, `min`, `max`,
+optionally a `subgroup` label for a breakdown row like "male"/"treatment").
 Unknown/unstated fields must be `null`, not guessed.
+
+`mean`/`sd`/`min`/`max` in `descriptive_stats` are extracted as strings, not
+numbers -- deliberately, to preserve the exact decimal places the paper
+printed (e.g. `"6.830"` not `6.83`). Stage E's GRIM check (`grim_consistent`
+in data_plausibility.jl) needs those trailing digits to determine the
+reported precision; a JSON number would silently drop them.
 """
 const CLAIMS_JSON_SCHEMA = """
 {"type":"object","properties":{
@@ -104,12 +114,18 @@ const CLAIMS_JSON_SCHEMA = """
   "outcome_var":{"type":["string","null"]},"key_regressors":{"type":"array","items":{"type":"string"}},
   "controls":{"type":"array","items":{"type":"string"}},
   "fixed_effects":{"type":"array","items":{"type":"string"}},"clustering":{"type":["string","null"]},
-  "sample_restriction":{"type":["string","null"]},"data_source":{"type":["string","null"]}
-},"required":["label","title","estimator","outcome_var","key_regressors","controls","fixed_effects","clustering","sample_restriction","data_source"]}},
+  "sample_restriction":{"type":["string","null"]},"data_source":{"type":["string","null"]},
+  "n":{"type":["integer","null"]}
+},"required":["label","title","estimator","outcome_var","key_regressors","controls","fixed_effects","clustering","sample_restriction","data_source","n"]}},
 "figures":{"type":"array","items":{"type":"object","properties":{
   "label":{"type":"string"},"description":{"type":"string"}
-},"required":["label","description"]}}
-},"required":["data_sources","data_processing_steps","tables","figures"]}
+},"required":["label","description"]}},
+"descriptive_stats":{"type":"array","items":{"type":"object","properties":{
+  "variable":{"type":"string"},"subgroup":{"type":["string","null"]},"n":{"type":["integer","null"]},
+  "mean":{"type":["string","null"]},"sd":{"type":["string","null"]},
+  "min":{"type":["string","null"]},"max":{"type":["string","null"]}
+},"required":["variable","subgroup","n","mean","sd","min","max"]}}
+},"required":["data_sources","data_processing_steps","tables","figures","descriptive_stats"]}
 """
 
 """
@@ -140,6 +156,20 @@ function claims_extraction_prompt(paper_text_path::String)
     Skip purely conceptual figures that have no replicable data behind them
     (flow diagrams, conceptual frameworks, schematics, screenshots, photos,
     maps) -- only extract figures that plot actual data or model output.
+
+    For each table, also extract `n`: the reported regression sample size
+    (the number of observations the estimation actually used), not the raw
+    data file's row count.
+
+    Separately, extract `descriptive_stats`: one entry per variable per row
+    of every summary-statistics / descriptive-statistics table in the paper
+    (commonly "Table 1"), with `n`, `mean`, `sd`, `min`, `max` exactly as
+    printed -- as strings, including trailing zeros and the exact number of
+    decimal places shown (e.g. "6.830", not "6.83") -- and `null` for any
+    cell the table doesn't report. If the table breaks a variable down by
+    subgroup (e.g. separate columns for "Male"/"Female" or
+    "Treatment"/"Control"), emit one entry per subgroup with `subgroup` set
+    to that label; use `subgroup: null` for the full-sample row.
     """
 end
 
