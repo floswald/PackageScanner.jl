@@ -109,7 +109,13 @@ end
 
 @testitem "build_claude_claims_cmd - flags and env" begin
     using PackageScanner
+    # stub CLI on PATH: CI has no `claude`, and the builder only needs to find it
+    bindir = mktempdir()
+    write(joinpath(bindir, "claude"), "#!/bin/sh\n")
+    chmod(joinpath(bindir, "claude"), 0o755)
+
     withenv(
+        "PATH" => bindir * ":" * ENV["PATH"],
         "CLAUDE_CONFIG_DIR" => "/custom/claude-config",
         "ANTHROPIC_API_KEY" => "sk-fake",
         "ANTHROPIC_AUTH_TOKEN" => "fake",
