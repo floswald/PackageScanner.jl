@@ -138,12 +138,11 @@ function build_crosscheck_cmd(bundle_dir::String; effort::String = "medium")
     bin = claude_binary()
     isnothing(bin) && error("claude CLI not found on PATH")
 
-    addenv(
+    with_claude_jpe_env(
         `$bin -p $(crosscheck_prompt(bundle_dir))
          --output-format json --tools Read --safe-mode --effort $effort
          --add-dir $bundle_dir
          --json-schema $CROSSCHECK_JSON_SCHEMA`,
-        "CLAUDE_CONFIG_DIR" => claude_jpe_config_dir(),
     )
 end
 
