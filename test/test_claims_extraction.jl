@@ -97,19 +97,24 @@ end
     @test ds_props["n"]["type"] == ["integer", "null"]
 end
 
-@testitem "claude_jpe_config_dir - respects env, falls back to ~/.claude-jpe" begin
+@testitem "claude_jpe_config_dir - ignores inherited CLAUDE_CONFIG_DIR" begin
     using PackageScanner
     withenv("CLAUDE_CONFIG_DIR" => nothing) do
         @test PackageScanner.claude_jpe_config_dir() == joinpath(homedir(), ".claude-jpe")
     end
     withenv("CLAUDE_CONFIG_DIR" => "/custom/dir") do
-        @test PackageScanner.claude_jpe_config_dir() == "/custom/dir"
+        @test PackageScanner.claude_jpe_config_dir() == joinpath(homedir(), ".claude-jpe")
     end
 end
 
 @testitem "build_claude_claims_cmd - flags and env" begin
     using PackageScanner
-    withenv("CLAUDE_CONFIG_DIR" => "/custom/claude-config") do
+    withenv(
+        "CLAUDE_CONFIG_DIR" => "/custom/claude-config",
+        "ANTHROPIC_API_KEY" => "sk-fake",
+        "ANTHROPIC_AUTH_TOKEN" => "fake",
+        "CLAUDE_CODE_OAUTH_TOKEN" => "fake",
+    ) do
         cmd = PackageScanner.build_claude_claims_cmd("/tmp/flattened.tex"; effort = "medium")
         cmd_str = string(cmd)
         @test occursin("--safe-mode", cmd_str)
@@ -118,7 +123,10 @@ end
         @test occursin("--json-schema", cmd_str)
         @test occursin("--effort", cmd_str)
         @test occursin("medium", cmd_str)
-        @test occursin("CLAUDE_CONFIG_DIR=/custom/claude-config", cmd_str)
+        @test "CLAUDE_CONFIG_DIR=$(joinpath(homedir(), ".claude-jpe"))" in cmd.env
+        @test !any(startswith("ANTHROPIC_API_KEY="), cmd.env)
+        @test !any(startswith("ANTHROPIC_AUTH_TOKEN="), cmd.env)
+        @test !any(startswith("CLAUDE_CODE_OAUTH_TOKEN="), cmd.env)
         @test occursin("--add-dir", cmd_str)
         @test occursin("/tmp", cmd_str)
     end

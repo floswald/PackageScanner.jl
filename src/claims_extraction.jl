@@ -23,12 +23,26 @@ claude_binary() = Sys.which("claude")
     claude_jpe_config_dir()
 
 The `CLAUDE_CONFIG_DIR` used by the `claude-jpe` shell alias (the JPE Claude
-Pro account, distinct from the user's personal one). Falls back to
-`~/.claude-jpe` if `CLAUDE_CONFIG_DIR` isn't already set in the environment
-(e.g. when this is called from a session that isn't itself a nested
-claude-jpe invocation).
+account, distinct from the user's personal one). Always `~/.claude-jpe`: an
+inherited `CLAUDE_CONFIG_DIR` is ignored on purpose, so a Julia session started
+from a personal shell can't send a call to the personal account.
 """
-claude_jpe_config_dir() = get(ENV, "CLAUDE_CONFIG_DIR", joinpath(homedir(), ".claude-jpe"))
+claude_jpe_config_dir() = joinpath(homedir(), ".claude-jpe")
+
+"""
+    with_claude_jpe_env(cmd::Cmd)
+
+Pin `cmd` to the JPE account: set `CLAUDE_CONFIG_DIR` and delete the auth
+variables that would take precedence over that dir's login. The rest of the
+environment is inherited.
+"""
+with_claude_jpe_env(cmd::Cmd) = addenv(
+    cmd,
+    "CLAUDE_CONFIG_DIR" => claude_jpe_config_dir(),
+    "ANTHROPIC_API_KEY" => nothing,
+    "ANTHROPIC_AUTH_TOKEN" => nothing,
+    "CLAUDE_CODE_OAUTH_TOKEN" => nothing,
+)
 
 """
     JOURNAL_OFFICE_UPLOADER_MARKERS
@@ -201,12 +215,11 @@ function build_claude_claims_cmd(paper_text_path::String; effort::String = "medi
     bin = claude_binary()
     isnothing(bin) && error("claude CLI not found on PATH")
 
-    addenv(
+    with_claude_jpe_env(
         `$bin -p $(claims_extraction_prompt(paper_text_path))
          --output-format json --tools Read --safe-mode --effort $effort
          --add-dir $(dirname(paper_text_path))
          --json-schema $CLAIMS_JSON_SCHEMA`,
-        "CLAUDE_CONFIG_DIR" => claude_jpe_config_dir(),
     )
 end
 

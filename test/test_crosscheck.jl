@@ -85,13 +85,21 @@ end
 
 @testitem "build_crosscheck_cmd - flags and env" begin
     using PackageScanner
-    withenv("CLAUDE_CONFIG_DIR" => "/custom/claude-config") do
+    withenv(
+        "CLAUDE_CONFIG_DIR" => "/custom/claude-config",
+        "ANTHROPIC_API_KEY" => "sk-fake",
+        "ANTHROPIC_AUTH_TOKEN" => "fake",
+        "CLAUDE_CODE_OAUTH_TOKEN" => "fake",
+    ) do
         cmd = PackageScanner.build_crosscheck_cmd("/tmp/bundle"; effort = "medium")
         cmd_str = string(cmd)
         @test occursin("--safe-mode", cmd_str)
         @test occursin("Read", cmd_str)
         @test occursin("--json-schema", cmd_str)
-        @test occursin("CLAUDE_CONFIG_DIR=/custom/claude-config", cmd_str)
+        @test "CLAUDE_CONFIG_DIR=$(joinpath(homedir(), ".claude-jpe"))" in cmd.env
+        @test !any(startswith("ANTHROPIC_API_KEY="), cmd.env)
+        @test !any(startswith("ANTHROPIC_AUTH_TOKEN="), cmd.env)
+        @test !any(startswith("CLAUDE_CODE_OAUTH_TOKEN="), cmd.env)
         @test occursin("--add-dir", cmd_str)
         @test occursin("/tmp/bundle", cmd_str)
     end
