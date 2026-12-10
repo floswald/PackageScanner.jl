@@ -224,6 +224,28 @@ function build_claude_claims_cmd(paper_text_path::String; effort::String = "medi
 end
 
 """
+    run_claude_json(cmd::Cmd)
+
+Run a `claude -p --output-format json` command and return the parsed envelope.
+On failure, throw an `ErrorException` carrying the exit code and the CLI's own
+error text. It never includes `cmd`: a `ProcessFailedException` prints the whole
+child environment, and callers write errors into reports.
+"""
+function run_claude_json(cmd::Cmd)
+    out = IOBuffer()
+    proc = run(pipeline(ignorestatus(cmd), stdout = out))
+    parsed = try
+        JSON.parse(String(take!(out)))
+    catch
+        nothing
+    end
+    ok = proc.exitcode == 0 && parsed isa AbstractDict && get(parsed, "is_error", true) == false
+    ok && return parsed
+    detail = parsed isa AbstractDict ? get(parsed, "result", "no result text") : "no JSON output"
+    error("claude -p failed (exit $(proc.exitcode)): $detail")
+end
+
+"""
     run_claude_claims_extraction(paper_text_path::String; effort = "medium")
 
 Run the headless claims-extraction call and return
@@ -231,10 +253,7 @@ Run the headless claims-extraction call and return
 """
 function run_claude_claims_extraction(paper_text_path::String; effort::String = "medium")
     cmd = build_claude_claims_cmd(paper_text_path; effort = effort)
-    out = read(cmd, String)
-    parsed = JSON.parse(out)
-
-    get(parsed, "is_error", true) == false || error("claude -p failed: $(get(parsed, "result", "unknown error"))")
+    parsed = run_claude_json(cmd)
 
     return (claims = parsed["structured_output"], cost_usd = get(parsed, "total_cost_usd", missing))
 end

@@ -131,3 +131,23 @@ end
         @test occursin("/tmp", cmd_str)
     end
 end
+
+@testitem "run_claude_json - surfaces the CLI error, never the environment" begin
+    fail(script) = try
+        PackageScanner.run_claude_json(setenv(`sh -c $script`, "SECRET_URL" => "https://secret.example"))
+    catch e
+        sprint(showerror, e)
+    end
+
+    msg = fail("echo '{\"is_error\": true, \"result\": \"Not logged in\"}'; exit 1")
+    @test occursin("Not logged in", msg)
+    @test occursin("exit 1", msg)
+    @test !occursin("secret.example", msg)
+
+    msg = fail("exit 2")
+    @test occursin("no JSON output", msg)
+    @test !occursin("secret.example", msg)
+
+    ok = PackageScanner.run_claude_json(`echo '{"is_error": false, "result": "fine"}'`)
+    @test ok["result"] == "fine"
+end

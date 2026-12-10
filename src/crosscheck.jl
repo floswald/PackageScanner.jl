@@ -154,10 +154,7 @@ Run the headless crosscheck call and return
 """
 function run_claude_crosscheck(bundle_dir::String; effort::String = "medium")
     cmd = build_crosscheck_cmd(bundle_dir; effort = effort)
-    out = read(cmd, String)
-    parsed = JSON.parse(out)
-
-    get(parsed, "is_error", true) == false || error("claude -p failed: $(get(parsed, "result", "unknown error"))")
+    parsed = run_claude_json(cmd)
 
     return (result = parsed["structured_output"], cost_usd = get(parsed, "total_cost_usd", missing))
 end
