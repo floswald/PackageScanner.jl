@@ -124,6 +124,7 @@ end
         cmd = PackageScanner.build_claude_claims_cmd("/tmp/flattened.tex"; effort = "medium")
         cmd_str = string(cmd)
         @test occursin("--safe-mode", cmd_str)
+        @test cmd.exec[findfirst(==("--model"), cmd.exec) + 1] == "sonnet"
         @test occursin("--tools", cmd_str)
         @test occursin("Read", cmd_str)
         @test occursin("--json-schema", cmd_str)
