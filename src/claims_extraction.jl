@@ -30,6 +30,14 @@ from a personal shell can't send a call to the personal account.
 claude_jpe_config_dir() = joinpath(homedir(), ".claude-jpe")
 
 """
+    CLAUDE_MODEL
+
+Model passed to every headless `claude` call, so results don't depend on the
+default set in each machine's `~/.claude-jpe/settings.json`.
+"""
+const CLAUDE_MODEL = "sonnet"
+
+"""
     with_claude_jpe_env(cmd::Cmd)
 
 Pin `cmd` to the JPE account: set `CLAUDE_CONFIG_DIR` and delete the auth
@@ -217,7 +225,7 @@ function build_claude_claims_cmd(paper_text_path::String; effort::String = "medi
 
     with_claude_jpe_env(
         `$bin -p $(claims_extraction_prompt(paper_text_path))
-         --output-format json --tools Read --safe-mode --effort $effort
+         --output-format json --tools Read --safe-mode --effort $effort --model $CLAUDE_MODEL
          --add-dir $(dirname(paper_text_path))
          --json-schema $CLAIMS_JSON_SCHEMA`,
     )

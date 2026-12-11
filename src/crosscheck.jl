@@ -140,7 +140,7 @@ function build_crosscheck_cmd(bundle_dir::String; effort::String = "medium")
 
     with_claude_jpe_env(
         `$bin -p $(crosscheck_prompt(bundle_dir))
-         --output-format json --tools Read --safe-mode --effort $effort
+         --output-format json --tools Read --safe-mode --effort $effort --model $CLAUDE_MODEL
          --add-dir $bundle_dir
          --json-schema $CROSSCHECK_JSON_SCHEMA`,
     )

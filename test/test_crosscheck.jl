@@ -100,6 +100,7 @@ end
         cmd = PackageScanner.build_crosscheck_cmd("/tmp/bundle"; effort = "medium")
         cmd_str = string(cmd)
         @test occursin("--safe-mode", cmd_str)
+        @test cmd.exec[findfirst(==("--model"), cmd.exec) + 1] == "sonnet"
         @test occursin("Read", cmd_str)
         @test occursin("--json-schema", cmd_str)
         @test "CLAUDE_CONFIG_DIR=$(joinpath(homedir(), ".claude-jpe"))" in cmd.env
