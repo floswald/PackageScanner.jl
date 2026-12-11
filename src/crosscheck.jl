@@ -147,6 +147,25 @@ function build_crosscheck_cmd(bundle_dir::String; effort::String = "medium")
 end
 
 """
+    check_verdicts(parsed, claims)
+
+Throw if the paper has claims but the CLI envelope `parsed` carries no verdicts.
+The JSON schema accepts empty arrays, so the call "succeeds" even when the model
+did not do the work. The error keeps what the CLI said, so the report explains
+what happened.
+"""
+function check_verdicts(parsed::AbstractDict, claims::AbstractDict)
+    n_claims = sum(length(get(claims, k, [])) for k in ("data_sources", "tables", "figures"))
+    (n_claims == 0 || !isempty(parsed["structured_output"]["verdicts"])) && return nothing
+    error("""
+    Stage D returned no verdicts for $n_claims claims.
+    num_turns: $(get(parsed, "num_turns", "?"))
+    stop_reason: $(get(parsed, "stop_reason", "?"))
+    permission_denials: $(JSON.json(get(parsed, "permission_denials", [])))
+    reply: $(first(string(get(parsed, "result", "")), 2000))""")
+end
+
+"""
     run_claude_crosscheck(bundle_dir::String; effort = "medium")
 
 Run the headless crosscheck call and return
@@ -155,6 +174,8 @@ Run the headless crosscheck call and return
 function run_claude_crosscheck(bundle_dir::String; effort::String = "medium")
     cmd = build_crosscheck_cmd(bundle_dir; effort = effort)
     parsed = run_claude_json(cmd)
+    claims = JSON.parse(read(joinpath(bundle_dir, "claims.json"), String))
+    check_verdicts(parsed, claims)
 
     return (result = parsed["structured_output"], cost_usd = get(parsed, "total_cost_usd", missing))
 end

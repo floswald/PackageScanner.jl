@@ -110,3 +110,22 @@ end
         @test occursin("/tmp/bundle", cmd_str)
     end
 end
+
+@testitem "check_verdicts - empty verdicts for a paper with claims is an error" begin
+    reply(verdicts) = Dict("structured_output" => Dict("verdicts" => verdicts),
+        "num_turns" => 2, "permission_denials" => [], "result" => "could not read the bundle")
+    claims = Dict("data_sources" => [Dict()], "tables" => [Dict()], "figures" => [])
+
+    msg = try
+        PackageScanner.check_verdicts(reply([]), claims)
+        ""
+    catch e
+        sprint(showerror, e)
+    end
+    @test occursin("no verdicts for 2 claims", msg)
+    @test occursin("could not read the bundle", msg)
+    @test occursin("num_turns: 2", msg)
+
+    @test PackageScanner.check_verdicts(reply([Dict()]), claims) === nothing
+    @test PackageScanner.check_verdicts(reply([]), Dict("tables" => [])) === nothing
+end
