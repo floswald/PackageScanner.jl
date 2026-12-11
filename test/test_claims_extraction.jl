@@ -109,7 +109,13 @@ end
 
 @testitem "build_claude_claims_cmd - flags and env" begin
     using PackageScanner
+    # stub CLI on PATH: CI has no `claude`, and the builder only needs to find it
+    bindir = mktempdir()
+    write(joinpath(bindir, "claude"), "#!/bin/sh\n")
+    chmod(joinpath(bindir, "claude"), 0o755)
+
     withenv(
+        "PATH" => bindir * ":" * ENV["PATH"],
         "CLAUDE_CONFIG_DIR" => "/custom/claude-config",
         "ANTHROPIC_API_KEY" => "sk-fake",
         "ANTHROPIC_AUTH_TOKEN" => "fake",
@@ -130,4 +136,24 @@ end
         @test occursin("--add-dir", cmd_str)
         @test occursin("/tmp", cmd_str)
     end
+end
+
+@testitem "run_claude_json - surfaces the CLI error, never the environment" begin
+    fail(script) = try
+        PackageScanner.run_claude_json(setenv(`sh -c $script`, "SECRET_URL" => "https://secret.example"))
+    catch e
+        sprint(showerror, e)
+    end
+
+    msg = fail("echo '{\"is_error\": true, \"result\": \"Not logged in\"}'; exit 1")
+    @test occursin("Not logged in", msg)
+    @test occursin("exit 1", msg)
+    @test !occursin("secret.example", msg)
+
+    msg = fail("exit 2")
+    @test occursin("no JSON output", msg)
+    @test !occursin("secret.example", msg)
+
+    ok = PackageScanner.run_claude_json(`echo '{"is_error": false, "result": "fine"}'`)
+    @test ok["result"] == "fine"
 end
