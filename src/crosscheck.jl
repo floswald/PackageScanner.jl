@@ -9,8 +9,7 @@
 # be spliced as source text into a generated runner script run inside
 # JULIA_RUNNER_ENV. Now a normal PackageScanner.jl function instead.
 #
-# Reads Stage A (report-data-dependencies.md), Stage B (report-readme-structure.md
-# -- optional, degrades gracefully if absent), Stage R (report-readme-review.md --
+# Reads Stage A (report-data-dependencies.md), Stage R (report-readme-review.md --
 # also optional/degrades gracefully, the qualitative LLM README review in JPE.jl's
 # readme_review.jl, a DE-triggered manual step, not run automatically), and Stage C
 # (claims.json) outputs from the paper's generated/ folder, and runs a single headless
@@ -58,8 +57,8 @@ const PLAUSIBLE_CREDIT = 0.5
     read_or_placeholder(path::String, placeholder::String)
 
 `read(path, String)` if `path` exists, else `placeholder`. Used so a missing
-optional input (e.g. Stage B's report, if that package's precheck predates
-the README structure audit) degrades gracefully instead of erroring.
+optional input (e.g. Stage R's README review, which is a separate
+DE-triggered step) degrades gracefully instead of erroring.
 """
 read_or_placeholder(path::String, placeholder::String) = isfile(path) ? read(path, String) : placeholder
 
@@ -69,7 +68,7 @@ read_or_placeholder(path::String, placeholder::String) = isfile(path) ? read(pat
 The prompt for the Stage D matching call. Points at the input bundle by
 directory (read via the `Read` tool) rather than embedding content inline.
 Deliberately excludes raw replication-package code content -- only Stage
-A/B/C's already-computed findings and file manifests -- to keep this a
+A/C's already-computed findings and file manifests -- to keep this a
 single turn, no agentic exploration loop.
 """
 function crosscheck_prompt(bundle_dir::String)
@@ -77,9 +76,6 @@ function crosscheck_prompt(bundle_dir::String)
     Read the files in $bundle_dir:
     - claims.json: structured claims extracted from the paper (Stage C).
     - data_dependencies.md: which data files are referenced by which code files (Stage A).
-    - readme_structure.md: README section checklist and data citation coverage (Stage B).
-      If this says "(not available)", Stage B wasn't run for this package -- proceed
-      without it, don't penalize claims for its absence.
     - readme_review.md: a qualitative LLM review of the README against a data-editor
       checklist (Stage R) -- e.g. it may note that a data source's access/license
       details are missing or vague. If this says "(not available)", Stage R wasn't
@@ -92,8 +88,8 @@ function crosscheck_prompt(bundle_dir::String)
     For each claim in claims.json (each data source, table, and figure), assess
     whether the package's code/data could plausibly implement it, based ONLY on the
     evidence in these files -- you do not have the code's actual content, only file
-    listings and Stage A/B's findings. Assign one of:
-    - "Matched": Stage A/B's findings directly support the claim (e.g. a data source
+    listings and Stage A's findings. Assign one of:
+    - "Matched": Stage A's findings directly support the claim (e.g. a data source
       the claim names is referenced by a specific code file per data_dependencies.md).
     - "Plausible": no direct evidence, but nothing contradicts it and the package's
       file listing is consistent with the claim (e.g. a plausibly-named script exists
@@ -222,7 +218,7 @@ function render_crosscheck_report(verdicts::Vector, coverage::Dict, orphan_code_
     - **Static plausibility only, not a reproducibility check.** No code was executed.
       This cannot catch logic bugs, wrong coefficients, or silently incorrect results.
     - **File-level citations only, not line-level.** The model did not see code file
-      contents -- only Stage A/B's pre-computed findings and file listings. Any
+      contents -- only Stage A's pre-computed findings and file listings. Any
       "supporting file" below is a plausibility signal, not a verified line reference.
     - **Coverage is relative to what Stage C extracted from the paper**, not to the
       paper's true full content. A claim Stage C missed is invisible to this score.

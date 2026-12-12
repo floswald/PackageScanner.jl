@@ -181,7 +181,6 @@ end
         
         # Verify other reports still generated correctly
         @test isfile(joinpath(out_dir, "report-file-sizes.md"))
-        @test isfile(joinpath(out_dir, "report-readme.md"))
     else
         @test_skip "Symlink test skipped on Windows"
     end
