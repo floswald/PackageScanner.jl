@@ -140,7 +140,6 @@ PackageScanner generates multiple markdown reports:
 - `report-file-paths.md` - File path analysis
 - `report-file-sizes.md` - File metadata
 - `report-duplicates.md` - Duplicate files
-- `report-readme.md` - README analysis
 - `report-cloc.md` - Code statistics
 - And more...
 

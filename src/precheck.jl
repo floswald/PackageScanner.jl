@@ -145,14 +145,6 @@ function precheck_package(pkg_loc::String;
     code_matches = scan_code_files(filter(x -> !any(contains.(x, no_code_scan)), codefiles))
     write_pii_report(data_matches, code_matches, out, splitat = dirname(pkg_loc))
 
-    # Parse README
-    @info "Read the README file"
-    read_README(pkg_loc, out)
-
-    # README structure audit: required sections + data citation coverage
-    @info "Audit README structure (required sections, data citation coverage)"
-    readme_structure_audit(pkg_loc, datafiles, out)
-
     @info "Precheck done. Reports written to $out"
 
 end
