@@ -94,7 +94,13 @@ function precheck_package(pkg_loc::String;
 
     # Cross-reference data files against code files (language-agnostic, static string search)
     @info "Cross-reference data files against code (data dependency audit)"
-    data_dependency_audit(datafiles, codefiles, out)
+    data_refs = data_dependency_audit(datafiles, codefiles, out)
+
+    # Read/write direction per data file, roots marked: input for the raw-data
+    # provenance stage (see provenance.jl). Not a report-*.md: internal only,
+    # never compiled into the author-facing report.
+    @info "Map data lineage (which code reads vs. writes each data file)"
+    write(joinpath(out, "data-lineage.md"), render_lineage(data_lineage(datafiles, codefiles; references = data_refs), pkg_loc))
 
     # Run cloc to get line counts
     @info "Running cloc for code statistics"
