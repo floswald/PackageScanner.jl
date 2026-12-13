@@ -146,7 +146,11 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
        does write under a dynamically built name is not an input).
     3. Classify each input:
        - "raw_cited": README cites it or gives precise access instructions.
-       - "raw_generated": authors generated it and the README says how.
+       - "raw_generated": authors generated it AND the README says how: the method
+         and the underlying sources (e.g. which lists a crosswalk was matched from,
+         where hand-collected dates come from, the experiment/survey protocol).
+         A README that only says "constructed by the authors" or describes the
+         file's contents without method or sources is "raw_undocumented".
        - "raw_undocumented": looks like original source data, but the README gives no
          citation or access route for it.
        - "derived_no_upstream": already processed (merged, cleaned, constructed

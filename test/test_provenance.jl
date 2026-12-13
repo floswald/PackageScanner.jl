@@ -240,3 +240,10 @@ end
     @test occursin("NEVER from what the README says", p)
     @test occursin("restricted_provided_to_editor", p)
 end
+
+@testitem "provenance_prompt - raw_generated needs method and sources" begin
+    using PackageScanner
+    p = PackageScanner.provenance_prompt("/tmp/b", "/tmp/p")
+    @test occursin("constructed by the authors", p)
+    @test occursin("without method or sources is \"raw_undocumented\"", p)
+end
