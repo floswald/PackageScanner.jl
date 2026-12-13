@@ -35,6 +35,7 @@ const PROVENANCE_CLASSES = [
     "derived_no_upstream",  # processed data whose producing code is not in the package
     "restricted_simulated", # confidential/licensed input, package ships a simulated stand-in
     "restricted_access_documented", # confidential/licensed input, not shipped, access route given
+    "restricted_provided_to_editor", # real confidential data present in the package for verification, not for publication
     "unclear",
 ]
 
@@ -45,14 +46,14 @@ Classes for confidential or licensed inputs. Their severity depends on
 `access_detail` (can an authorized researcher rebuild the exact extract?), not
 on the class alone: see `provenance_severity`.
 """
-const RESTRICTED_CLASSES = ["restricted_simulated", "restricted_access_documented"]
+const RESTRICTED_CLASSES = ["restricted_simulated", "restricted_access_documented", "restricted_provided_to_editor"]
 
 const PROVENANCE_JSON_SCHEMA = """
 {"type":"object","properties":{
 "inputs":{"type":"array","items":{"type":"object","properties":{
   "file":{"type":"string"},
   "in_package":{"type":"boolean"},
-  "classification":{"type":"string","enum":["raw_cited","raw_generated","raw_undocumented","derived_no_upstream","restricted_simulated","restricted_access_documented","unclear"]},
+  "classification":{"type":"string","enum":["raw_cited","raw_generated","raw_undocumented","derived_no_upstream","restricted_simulated","restricted_access_documented","restricted_provided_to_editor","unclear"]},
   "source":{"type":["string","null"]},
   "citation":{"type":["string","null"]},
   "access_detail":{"type":["string","null"],"enum":["full","partial","none",null]},
@@ -145,7 +146,11 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
        does write under a dynamically built name is not an input).
     3. Classify each input:
        - "raw_cited": README cites it or gives precise access instructions.
-       - "raw_generated": authors generated it and the README says how.
+       - "raw_generated": authors generated it AND the README says how: the method
+         and the underlying sources (e.g. which lists a crosswalk was matched from,
+         where hand-collected dates come from, the experiment/survey protocol).
+         A README that only says "constructed by the authors" or describes the
+         file's contents without method or sources is "raw_undocumented".
        - "raw_undocumented": looks like original source data, but the README gives no
          citation or access route for it.
        - "derived_no_upstream": already processed (merged, cleaned, constructed
@@ -157,8 +162,14 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
          package ships a simulated/synthetic stand-in in its place.
        - "restricted_access_documented": the real input is confidential or licensed
          and not shipped (no stand-in); the README describes how to get it.
+       - "restricted_provided_to_editor": the REAL confidential or licensed input IS
+         present in the package (often in a folder named like confidential/,
+         not_for_publication/, restricted/), supplied for verification but not for
+         publication. Use this even if a synthetic stand-in with the same name also
+         exists elsewhere, and even if the README says "not provided" (the README is
+         often written for the public version).
        - "unclear": cannot tell.
-       For the two restricted classes, set `access_detail`. It grades ONLY how
+       For the restricted classes, set `access_detail`. It grades ONLY how
        precisely the README documents the extract, from the point of view of a
        researcher who HAS been granted access to the provider. Who may obtain access
        (Fed staff only, licence holders, confidential identities) must NOT change the
@@ -187,6 +198,16 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
        that is already covered by an entry in `inputs` (including restricted and
        simulated ones): its documentation is judged there, not here. Grep the code
        for the source before listing it.
+
+    One entry per dataset, not per file: files of the same series (yearly or monthly
+    files, format copies such as .dta/.csv/.xlsx of one table, per-institution
+    downloads) form one entry. Report one representative path in `file` and name
+    the siblings in `evidence`. Severity counts are per entry.
+
+    `in_package`: decide it by checking the file system (Glob for the file's name
+    anywhere under $pkg_dir), NEVER from what the README says. If the README says a
+    file is not provided but it exists, set `in_package` true and note the mismatch
+    in `evidence`. Report the real file's path, not a stand-in's, when both exist.
 
     Paths: report `file` relative to $pkg_dir. Do not run code. Do not invent
     citations, DOIs, or file contents you did not see. `summary`: 2-4 sentences
