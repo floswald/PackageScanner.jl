@@ -199,6 +199,11 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
        simulated ones): its documentation is judged there, not here. Grep the code
        for the source before listing it.
 
+    One entry per dataset, not per file: files of the same series (yearly or monthly
+    files, format copies such as .dta/.csv/.xlsx of one table, per-institution
+    downloads) form one entry. Report one representative path in `file` and name
+    the siblings in `evidence`. Severity counts are per entry.
+
     `in_package`: decide it by checking the file system (Glob for the file's name
     anywhere under $pkg_dir), NEVER from what the README says. If the README says a
     file is not provided but it exists, set `in_package` true and note the mismatch

@@ -247,3 +247,8 @@ end
     @test occursin("constructed by the authors", p)
     @test occursin("without method or sources is \"raw_undocumented\"", p)
 end
+
+@testitem "provenance_prompt - one entry per dataset" begin
+    using PackageScanner
+    @test occursin("One entry per dataset, not per file", PackageScanner.provenance_prompt("/tmp/b", "/tmp/p"))
+end
