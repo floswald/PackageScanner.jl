@@ -219,3 +219,11 @@ end
         @test lin[df].readers == [cf]
     end
 end
+
+@testitem "provenance_prompt - access_detail grades documentation, not who may access" begin
+    using PackageScanner
+    p = PackageScanner.provenance_prompt("/tmp/b", "/tmp/p")
+    @test occursin("HAS been granted access", p)
+    @test occursin("must NOT change the", p)
+    @test occursin("provider or the dataset itself cannot be identified", p)
+end

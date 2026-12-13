@@ -87,9 +87,10 @@ const PROVENANCE_SEVERITY = Dict(
 
 Severity of a restricted input by `access_detail`: `full` = an authorized
 researcher could rebuild the exact extract (identifiers, fields/variables,
-query or sample definition, date); `partial` = provider and series named but
-the extract is not reproducible as described; `none` (or missing) = no usable
-access route.
+query or sample definition, date); `partial` = provider and dataset identifiable
+but the extract is not reproducible as described; `none` (or missing) = the
+provider or dataset cannot be identified. Graded on documentation only, never
+on who is allowed access (prompt rule; see `provenance_prompt`).
 """
 const RESTRICTED_SEVERITY = Dict("full" => "OK", "partial" => "Medium", "none" => "High")
 
@@ -157,12 +158,19 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
        - "restricted_access_documented": the real input is confidential or licensed
          and not shipped (no stand-in); the README describes how to get it.
        - "unclear": cannot tell.
-       For the two restricted classes, set `access_detail`, judged against the REAL
-       data: "full" if an authorized researcher could rebuild the exact extract from
-       the README (identifiers such as tickers/RICs/series or variable codes, fields,
-       the query or sample definition, and the extraction date); "partial" if the
-       provider and series are named but the extract is not reproducible as
-       described; "none" if there is no usable access route. In `access_gaps` list
+       For the two restricted classes, set `access_detail`. It grades ONLY how
+       precisely the README documents the extract, from the point of view of a
+       researcher who HAS been granted access to the provider. Who may obtain access
+       (Fed staff only, licence holders, confidential identities) must NOT change the
+       grade; note access restrictions in `evidence` instead.
+       - "full": that researcher could rebuild the exact extract from the README
+         (identifiers such as tickers/RICs/series or variable codes, fields, the query
+         or sample definition, and the extraction date).
+       - "partial": the provider and the dataset/form/series are identifiable, but
+         the extract is not reproducible as described (missing identifiers, fields,
+         sample definition or date).
+       - "none": the provider or the dataset itself cannot be identified from the
+         README. In `access_gaps` list
        concretely what is missing (e.g. "no Bloomberg tickers or fields"), or null.
        For all other classes set `access_detail` and `access_gaps` to null.
        In `source` name the original source it comes from if identifiable; in

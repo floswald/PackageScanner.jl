@@ -232,18 +232,42 @@ function build_claude_claims_cmd(paper_text_path::String; effort::String = "medi
 end
 
 """
-    run_claude_json(cmd::Cmd)
+    CLAUDE_TIMEOUT_S
+
+Wall-clock limit for one headless `claude -p` call, in seconds. A normal
+Stage C/D/provenance call takes well under five minutes; a hung call (seen in
+practice: a child sitting idle for 40 minutes) would otherwise block an
+unattended runner forever.
+"""
+const CLAUDE_TIMEOUT_S = 1200
+
+"""
+    run_claude_json(cmd::Cmd; timeout_s = CLAUDE_TIMEOUT_S)
 
 Run a `claude -p --output-format json` command and return the parsed envelope.
 On failure, throw an `ErrorException` carrying the exit code and the CLI's own
 error text. It never includes `cmd`: a `ProcessFailedException` prints the whole
 child environment, and callers write errors into reports.
+
+The child gets `stdin = devnull` (it must never wait on the parent's
+terminal) and is killed after `timeout_s` seconds, which also throws.
 """
-function run_claude_json(cmd::Cmd)
-    out = IOBuffer()
-    proc = run(pipeline(ignorestatus(cmd), stdout = out))
+function run_claude_json(cmd::Cmd; timeout_s::Real = CLAUDE_TIMEOUT_S)
+    proc = open(pipeline(ignorestatus(cmd), stdin = devnull), "r")
+    reader = @async read(proc, String)
+    timed_out = Ref(false)
+    timer = Timer(timeout_s) do _
+        if process_running(proc)
+            timed_out[] = true
+            kill(proc)
+        end
+    end
+    wait(proc)
+    close(timer)
+    raw = fetch(reader)
+    timed_out[] && error("claude -p timed out after $(timeout_s) s and was killed")
     parsed = try
-        JSON.parse(String(take!(out)))
+        JSON.parse(raw)
     catch
         nothing
     end

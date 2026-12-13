@@ -158,3 +158,24 @@ end
     ok = PackageScanner.run_claude_json(`echo '{"is_error": false, "result": "fine"}'`)
     @test ok["result"] == "fine"
 end
+
+@testitem "run_claude_json - kills a hung child after timeout_s" begin
+    using PackageScanner
+    t = @elapsed err = try
+        PackageScanner.run_claude_json(`sleep 30`; timeout_s = 1)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ErrorException
+    @test occursin("timed out after 1 s", err.msg)
+    @test t < 10
+end
+
+@testitem "run_claude_json - child stdin is devnull, never the parent's" begin
+    using PackageScanner
+    # `cat` echoes stdin: with devnull it reads EOF at once and prints nothing,
+    # so the output is not JSON -> error, and no hang.
+    t = @elapsed @test_throws ErrorException PackageScanner.run_claude_json(`cat`; timeout_s = 5)
+    @test t < 4
+end
