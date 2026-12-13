@@ -39,6 +39,7 @@ include("data_dependency_audit.jl")
 include("latex_extraction.jl")
 include("claims_extraction.jl")
 include("crosscheck.jl")
+include("provenance.jl")
 include("precheck.jl")
 include("zip.jl")
 

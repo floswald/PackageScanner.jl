@@ -1,0 +1,284 @@
+# Raw-data provenance stage.
+#
+# Question: does the package's pipeline start from raw data? A common failure
+# is a package whose code begins at a derived dataset (`panel_clean.dta`) while
+# the README cites the original source (with a DOI, even) -- every other check
+# passes, because the source *is* cited and *some* file *is* loaded, but the
+# preprocessing between the two is not in the package.
+#
+# Definition used here. A pipeline input is acceptably raw if no code in the
+# package produces it AND it has one of:
+#   - a data citation, ideally a DOI, resolving to the source;
+#   - precise access instructions (where, which extract/query, version/date);
+#   - for author-generated data (experiment, survey, scraping, simulation
+#     inputs), a description of how it was generated, ideally with the
+#     instruments or collection code.
+# An input no code produces that is visibly processed (merged, cleaned,
+# constructed variables, sample restrictions applied) is "derived with no
+# upstream code" -- the core finding this stage exists for.
+#
+# Inputs: `data-lineage.md` (deterministic read/write map with roots marked,
+# from `data_lineage`/`render_lineage` in data_dependency_audit.jl), optional
+# Stage C `claims.json` data sources, and read-only access to the full
+# package (Read/Glob/Grep) so the model can read the README, open code around
+# a root, and find files the code loads that aren't shipped (restricted data)
+# or whose names are built dynamically.
+#
+# Same shape as crosscheck.jl: schema-forced single `claude -p` call, prompt
+# and flags split out so they are testable without calling `claude`, an
+# empty-output guard, deterministic severity counts computed in Julia.
+
+const PROVENANCE_CLASSES = [
+    "raw_cited",            # citation/DOI or precise access instructions in the README
+    "raw_generated",        # author-generated, with a description of how
+    "raw_undocumented",     # looks raw, but no citation or access instructions
+    "derived_no_upstream",  # processed data whose producing code is not in the package
+    "unclear",
+]
+
+const PROVENANCE_JSON_SCHEMA = """
+{"type":"object","properties":{
+"inputs":{"type":"array","items":{"type":"object","properties":{
+  "file":{"type":"string"},
+  "in_package":{"type":"boolean"},
+  "classification":{"type":"string","enum":["raw_cited","raw_generated","raw_undocumented","derived_no_upstream","unclear"]},
+  "source":{"type":["string","null"]},
+  "citation":{"type":["string","null"]},
+  "evidence":{"type":"string"}
+},"required":["file","in_package","classification","source","citation","evidence"]}},
+"sources_without_raw_input":{"type":"array","items":{"type":"object","properties":{
+  "source":{"type":"string"},
+  "issue":{"type":"string"}
+},"required":["source","issue"]}},
+"summary":{"type":"string"}
+},"required":["inputs","sources_without_raw_input","summary"]}
+"""
+
+"""
+    PROVENANCE_SEVERITY
+
+Severity per classification, assigned in Julia (not by the model) so the
+counts are auditable from the per-input list.
+"""
+const PROVENANCE_SEVERITY = Dict(
+    "raw_cited" => "OK",
+    "raw_generated" => "OK",
+    "raw_undocumented" => "High",
+    "derived_no_upstream" => "High",
+    "unclear" => "Medium",
+)
+
+"""
+    provenance_prompt(bundle_dir, pkg_dir)
+
+Prompt for the provenance call. Both directories are stated as absolute paths
+(and granted via `--add-dir` in `build_provenance_cmd`).
+"""
+function provenance_prompt(bundle_dir::String, pkg_dir::String)
+    """
+    You are assisting a journal data editor. Decide whether this replication
+    package's pipeline starts from RAW data, or from derived data whose
+    preprocessing is not in the package.
+
+    The full replication package is at $pkg_dir (read-only; use Glob/Grep/Read).
+    Supporting files are in $bundle_dir:
+    - data-lineage.md: a static map of which code files read and which write each
+      data file in the package. Rows marked ROOT are read by code but written by no
+      code: the pipeline's starting points. This map is a string-matching heuristic,
+      a lead, not ground truth (it misses dynamically built file names).
+    - data_sources.json: data sources the paper itself names (from an earlier LLM
+      pass over the paper), or "(not available)".
+
+    Definition. A pipeline input is acceptably RAW if no code in the package produces
+    it AND the README gives one of:
+    - a data citation (ideally a DOI) identifying the source;
+    - precise access instructions: where to get it, which extract/query/variables,
+      version or download date;
+    - for data the authors generated themselves (experiment, survey, scraping,
+      fieldwork), a description of how it was generated, ideally with the
+      instruments or collection code.
+
+    Steps:
+    1. Find and read the README (any format) in the package.
+    2. Determine the pipeline inputs: every ROOT in data-lineage.md, plus data files
+       the code loads that are NOT in the package (restricted or to-be-downloaded
+       data; grep the main/master script and the scripts that read ROOTs). Correct
+       the lineage map where code shows it is wrong (e.g. a ROOT that some script
+       does write under a dynamically built name is not an input).
+    3. Classify each input:
+       - "raw_cited": README cites it or gives precise access instructions.
+       - "raw_generated": authors generated it and the README says how.
+       - "raw_undocumented": looks like original source data, but the README gives no
+         citation or access route for it.
+       - "derived_no_upstream": already processed (merged, cleaned, constructed
+         variables, sample restrictions, collapsed/aggregated, names like *_clean,
+         *_final, *_merged, analysis_sample, panel) and the code that produced it
+         is not in the package. Look inside the file's name, its variables if cheap
+         to see (e.g. a CSV header), and how the reading script uses it.
+       - "unclear": cannot tell.
+       In `source` name the original source it comes from if identifiable; in
+       `citation` quote the README's citation/DOI/URL for it, or null. In
+       `evidence` say concretely why (README section, script and what it does).
+    4. Reverse check: list in `sources_without_raw_input` each data source cited in
+       the README or named in data_sources.json for which the code has no raw input
+       (e.g. README cites the CPS with a DOI, but code starts from a merged panel).
+
+    Paths: report `file` relative to $pkg_dir. Do not run code. Do not invent
+    citations, DOIs, or file contents you did not see. `summary`: 2-4 sentences
+    for the data editor on whether the package starts from raw data.
+    """
+end
+
+"""
+    build_provenance_cmd(bundle_dir, pkg_dir; effort = "medium")
+
+Headless `claude -p` call, same budget discipline as `build_crosscheck_cmd`
+(`--safe-mode`, schema-forced output, `CLAUDE_MODEL`), but with
+`Read`/`Glob`/`Grep` since the model must look at the README and code. Both
+directories are granted with `--add-dir`: without it reads are silently
+denied and the schema still yields a valid, empty answer.
+"""
+function build_provenance_cmd(bundle_dir::String, pkg_dir::String; effort::String = "medium")
+    bin = claude_binary()
+    isnothing(bin) && error("claude CLI not found on PATH")
+
+    with_claude_jpe_env(
+        `$bin -p $(provenance_prompt(bundle_dir, pkg_dir))
+         --output-format json --tools Read,Glob,Grep --safe-mode --effort $effort --model $CLAUDE_MODEL
+         --add-dir $bundle_dir --add-dir $pkg_dir
+         --json-schema $PROVENANCE_JSON_SCHEMA`,
+    )
+end
+
+"""
+    count_roots(lineage_md::AbstractString) -> Int
+
+Number of ROOT rows in a `render_lineage` table.
+"""
+count_roots(lineage_md::AbstractString) = count(l -> occursin(r"^\|[^|]*\|\s*ROOT\s*\|", l), split(lineage_md, '\n'))
+
+"""
+    check_inputs(parsed, n_roots)
+
+Throw if the lineage map has roots but the model classified no inputs: the
+schema accepts an empty array, so a denied-reads run would otherwise look
+like success. Keeps the CLI's diagnostics in the error.
+"""
+function check_inputs(parsed::AbstractDict, n_roots::Integer)
+    (n_roots == 0 || !isempty(parsed["structured_output"]["inputs"])) && return nothing
+    error("""
+    provenance stage returned no inputs for $n_roots pipeline root(s).
+    num_turns: $(get(parsed, "num_turns", "?"))
+    stop_reason: $(get(parsed, "stop_reason", "?"))
+    permission_denials: $(JSON.json(get(parsed, "permission_denials", [])))
+    reply: $(first(string(get(parsed, "result", "")), 2000))""")
+end
+
+"""
+    write_provenance_bundle(bundle_dir, gen_dir)
+
+Copy the stage's inputs from `gen_dir` (the precheck output folder) into
+`bundle_dir`: `data-lineage.md`, and the `data_sources` of `claims.json` as
+`data_sources.json`. Missing inputs become "(not available)".
+"""
+function write_provenance_bundle(bundle_dir::String, gen_dir::String)
+    write(joinpath(bundle_dir, "data-lineage.md"),
+          read_or_placeholder(joinpath(gen_dir, "data-lineage.md"), "(not available)"))
+    claims_path = joinpath(gen_dir, "claims.json")
+    sources = isfile(claims_path) ? JSON.json(get(JSON.parse(read(claims_path, String)), "data_sources", []), 2) : "(not available)"
+    write(joinpath(bundle_dir, "data_sources.json"), sources)
+    return bundle_dir
+end
+
+"""
+    run_claude_provenance(pkg_dir, gen_dir; effort = "medium")
+
+Run the provenance stage on the package at `pkg_dir` (must be the COMPLETE
+package with data files, not a .gitignore-filtered checkout) using the
+precheck outputs in `gen_dir`. Returns
+`(result = <structured_output>, cost_usd = <reported cost>)`.
+"""
+function run_claude_provenance(pkg_dir::String, gen_dir::String; effort::String = "medium")
+    bundle_dir = mktempdir()
+    try
+        write_provenance_bundle(bundle_dir, gen_dir)
+        parsed = run_claude_json(build_provenance_cmd(bundle_dir, abspath(pkg_dir); effort = effort))
+        check_inputs(parsed, count_roots(read(joinpath(bundle_dir, "data-lineage.md"), String)))
+        return (result = parsed["structured_output"], cost_usd = get(parsed, "total_cost_usd", missing))
+    finally
+        rm(bundle_dir; recursive = true, force = true)
+    end
+end
+
+"""
+    provenance_counts(inputs) -> Dict
+
+Counts per classification and per severity (`PROVENANCE_SEVERITY`).
+"""
+function provenance_counts(inputs::AbstractVector)
+    by_class = Dict(c => count(i -> i["classification"] == c, inputs) for c in PROVENANCE_CLASSES)
+    by_sev = Dict(s => sum(by_class[c] for c in PROVENANCE_CLASSES if PROVENANCE_SEVERITY[c] == s; init = 0)
+                  for s in ("OK", "Medium", "High"))
+    return Dict("by_classification" => by_class, "by_severity" => by_sev, "n_inputs" => length(inputs))
+end
+
+"""
+    render_provenance_report(result) -> String
+
+Markdown report: caveats, verdict line, counts, high-severity inputs first,
+then sources without a raw input, then everything else.
+"""
+function render_provenance_report(result::AbstractDict)
+    inputs = result["inputs"]
+    unbacked = result["sources_without_raw_input"]
+    counts = provenance_counts(inputs)
+    sev(i) = PROVENANCE_SEVERITY[i["classification"]]
+
+    io = IOBuffer()
+    println(io, "### Raw-Data Provenance\n")
+    println(io, "_Generated on $(Dates.now())_\n")
+    println(io, """
+    **Caveats:** static review by an LLM, no code was run. The starting points come
+    from a string-matching map of which code reads/writes each file, corrected by the
+    model where it read the code. Treat findings as leads for the replicator.
+    """)
+    n_high = counts["by_severity"]["High"] + length(unbacked)
+    verdict = n_high == 0 ? "✅ Pipeline appears to start from documented raw data." :
+              "❌ $n_high issue(s): pipeline may start from derived or undocumented data."
+    println(io, "**Verdict:** $verdict\n")
+    println(io, result["summary"], "\n")
+
+    println(io, "| Classification | n |")
+    println(io, "|----------------|---|")
+    for c in PROVENANCE_CLASSES
+        println(io, "| $c | $(counts["by_classification"][c]) |")
+    end
+    println(io, "| sources without raw input | $(length(unbacked)) |\n")
+
+    function item(i)
+        icon = sev(i) == "High" ? "❌" : (sev(i) == "Medium" ? "🟡" : "✅")
+        loc = i["in_package"] ? "" : " (not in package)"
+        println(io, "$icon **`$(i["file"])`**$loc — $(i["classification"])")
+        isnothing(i["source"]) || println(io, "- source: $(i["source"])")
+        isnothing(i["citation"]) || println(io, "- citation: $(i["citation"])")
+        println(io, "- $(i["evidence"])\n")
+    end
+
+    high = filter(i -> sev(i) == "High", inputs)
+    if !isempty(high)
+        println(io, "#### Inputs needing attention\n")
+        foreach(item, high)
+    end
+    if !isempty(unbacked)
+        println(io, "#### Cited sources with no raw input in the code\n")
+        for u in unbacked
+            println(io, "❌ **$(u["source"])** — $(u["issue"])\n")
+        end
+    end
+    rest = filter(i -> sev(i) != "High", inputs)
+    if !isempty(rest)
+        println(io, "#### Other inputs\n")
+        foreach(item, rest)
+    end
+    return String(take!(io))
+end
