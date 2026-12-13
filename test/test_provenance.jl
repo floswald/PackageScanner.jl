@@ -227,3 +227,16 @@ end
     @test occursin("must NOT change the", p)
     @test occursin("provider or the dataset itself cannot be identified", p)
 end
+
+@testitem "provenance - provided-to-editor class and file-system in_package rule" begin
+    using PackageScanner, JSON
+    @test "restricted_provided_to_editor" in PackageScanner.PROVENANCE_CLASSES
+    @test "restricted_provided_to_editor" in PackageScanner.RESTRICTED_CLASSES
+    enum = JSON.parse(PackageScanner.PROVENANCE_JSON_SCHEMA)["properties"]["inputs"]["items"]["properties"]["classification"]["enum"]
+    @test Set(enum) == Set(PackageScanner.PROVENANCE_CLASSES)
+    sev = PackageScanner.provenance_severity
+    @test sev(Dict("classification" => "restricted_provided_to_editor", "access_detail" => "partial")) == "Medium"
+    p = PackageScanner.provenance_prompt("/tmp/b", "/tmp/p")
+    @test occursin("NEVER from what the README says", p)
+    @test occursin("restricted_provided_to_editor", p)
+end
