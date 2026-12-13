@@ -214,9 +214,14 @@ it, by scanning each code line that mentions the data file's basename or stem
 (see `data_file_tokens`) and classifying it with `is_write_line`. A code file
 that both reads and writes a data file is listed under both.
 
+Pass `references` (the return value of `data_dependency_audit` on the same
+files) to scan only the code files already known to mention each data file:
+same result, without the all-pairs line scan on large packages.
+
 Returns `Dict(datafile => (readers = Vector{String}, writers = Vector{String}))`.
 """
-function data_lineage(datafiles::AbstractVector, codefiles::AbstractVector; min_stem_length::Int = 3)
+function data_lineage(datafiles::AbstractVector, codefiles::AbstractVector; min_stem_length::Int = 3,
+                      references::Union{Nothing,AbstractDict} = nothing)
     code_lines = Dict{String, Vector{String}}()
     for cf in codefiles
         code_lines[cf] = try
@@ -231,7 +236,9 @@ function data_lineage(datafiles::AbstractVector, codefiles::AbstractVector; min_
     for df in datafiles
         tokens = data_file_tokens(df; min_stem_length = min_stem_length)
         readers, writers = String[], String[]
-        for (cf, lines) in code_lines
+        candidates = isnothing(references) ? keys(code_lines) : get(references, df, String[])
+        for cf in candidates
+            lines = get(code_lines, cf, String[])
             for line in lines
                 any(t -> token_occurs(t, line), tokens) || continue
                 if is_write_line(line)

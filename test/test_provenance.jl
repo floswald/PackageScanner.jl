@@ -164,3 +164,21 @@ end
     ok = Dict("inputs" => [result["inputs"][2]], "sources_without_raw_input" => [], "summary" => "Fine.")
     @test occursin("✅ Pipeline appears to start", PackageScanner.render_provenance_report(ok))
 end
+
+@testitem "data_lineage - references prefilter gives identical result" setup = [ProvenanceFixture] begin
+    using PackageScanner
+    mktempdir() do root
+        pkg, datafiles, codefiles = make_pkg(root; good = true)
+        out = joinpath(root, "generated"); mkpath(out)
+        refs = PackageScanner.data_dependency_audit(datafiles, codefiles, out)
+        @test PackageScanner.data_lineage(datafiles, codefiles; references = refs) ==
+              PackageScanner.data_lineage(datafiles, codefiles)
+    end
+end
+
+@testitem "render_provenance_report - zero inputs is a warning, not a pass" begin
+    using PackageScanner
+    r = PackageScanner.render_provenance_report(Dict("inputs" => [], "sources_without_raw_input" => [], "summary" => "x"))
+    @test occursin("⚠️ No pipeline inputs identified", r)
+    @test !occursin("✅", r)
+end

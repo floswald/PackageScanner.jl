@@ -243,8 +243,9 @@ function render_provenance_report(result::AbstractDict)
     model where it read the code. Treat findings as leads for the replicator.
     """)
     n_high = counts["by_severity"]["High"] + length(unbacked)
-    verdict = n_high == 0 ? "✅ Pipeline appears to start from documented raw data." :
-              "❌ $n_high issue(s): pipeline may start from derived or undocumented data."
+    verdict = n_high > 0 ? "❌ $n_high issue(s): pipeline may start from derived or undocumented data." :
+              isempty(inputs) ? "⚠️ No pipeline inputs identified: nothing was checked, review by hand." :
+              "✅ Pipeline appears to start from documented raw data."
     println(io, "**Verdict:** $verdict\n")
     println(io, result["summary"], "\n")
 
