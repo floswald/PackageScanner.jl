@@ -239,7 +239,10 @@ function data_lineage(datafiles::AbstractVector, codefiles::AbstractVector; min_
         candidates = isnothing(references) ? keys(code_lines) : get(references, df, String[])
         for cf in candidates
             lines = get(code_lines, cf, String[])
-            for line in lines
+            for raw_line in lines
+                # Stata local macros (`name') are tempfiles/locals, not data files:
+                # `save `rssd_map'' saves a tempfile, not rssd_map.xlsx.
+                line = replace(raw_line, r"`[^`']*'" => "")
                 any(t -> token_occurs(t, line), tokens) || continue
                 if is_write_line(line)
                     cf in writers || push!(writers, cf)

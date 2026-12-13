@@ -33,19 +33,32 @@ const PROVENANCE_CLASSES = [
     "raw_generated",        # author-generated, with a description of how
     "raw_undocumented",     # looks raw, but no citation or access instructions
     "derived_no_upstream",  # processed data whose producing code is not in the package
+    "restricted_simulated", # confidential/licensed input, package ships a simulated stand-in
+    "restricted_access_documented", # confidential/licensed input, not shipped, access route given
     "unclear",
 ]
+
+"""
+    RESTRICTED_CLASSES
+
+Classes for confidential or licensed inputs. Their severity depends on
+`access_detail` (can an authorized researcher rebuild the exact extract?), not
+on the class alone: see `provenance_severity`.
+"""
+const RESTRICTED_CLASSES = ["restricted_simulated", "restricted_access_documented"]
 
 const PROVENANCE_JSON_SCHEMA = """
 {"type":"object","properties":{
 "inputs":{"type":"array","items":{"type":"object","properties":{
   "file":{"type":"string"},
   "in_package":{"type":"boolean"},
-  "classification":{"type":"string","enum":["raw_cited","raw_generated","raw_undocumented","derived_no_upstream","unclear"]},
+  "classification":{"type":"string","enum":["raw_cited","raw_generated","raw_undocumented","derived_no_upstream","restricted_simulated","restricted_access_documented","unclear"]},
   "source":{"type":["string","null"]},
   "citation":{"type":["string","null"]},
+  "access_detail":{"type":["string","null"],"enum":["full","partial","none",null]},
+  "access_gaps":{"type":["string","null"]},
   "evidence":{"type":"string"}
-},"required":["file","in_package","classification","source","citation","evidence"]}},
+},"required":["file","in_package","classification","source","citation","access_detail","access_gaps","evidence"]}},
 "sources_without_raw_input":{"type":"array","items":{"type":"object","properties":{
   "source":{"type":"string"},
   "issue":{"type":"string"}
@@ -57,8 +70,9 @@ const PROVENANCE_JSON_SCHEMA = """
 """
     PROVENANCE_SEVERITY
 
-Severity per classification, assigned in Julia (not by the model) so the
-counts are auditable from the per-input list.
+Severity per non-restricted classification, assigned in Julia (not by the
+model) so the counts are auditable from the per-input list. Restricted
+classes go through `RESTRICTED_SEVERITY` instead.
 """
 const PROVENANCE_SEVERITY = Dict(
     "raw_cited" => "OK",
@@ -67,6 +81,29 @@ const PROVENANCE_SEVERITY = Dict(
     "derived_no_upstream" => "High",
     "unclear" => "Medium",
 )
+
+"""
+    RESTRICTED_SEVERITY
+
+Severity of a restricted input by `access_detail`: `full` = an authorized
+researcher could rebuild the exact extract (identifiers, fields/variables,
+query or sample definition, date); `partial` = provider and series named but
+the extract is not reproducible as described; `none` (or missing) = no usable
+access route.
+"""
+const RESTRICTED_SEVERITY = Dict("full" => "OK", "partial" => "Medium", "none" => "High")
+
+"""
+    provenance_severity(input) -> String
+
+"OK", "Medium" or "High" for one classified input.
+"""
+function provenance_severity(i::AbstractDict)
+    c = i["classification"]
+    c in RESTRICTED_CLASSES || return PROVENANCE_SEVERITY[c]
+    d = get(i, "access_detail", nothing)
+    return RESTRICTED_SEVERITY[isnothing(d) ? "none" : d]
+end
 
 """
     provenance_prompt(bundle_dir, pkg_dir)
@@ -115,13 +152,33 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
          *_final, *_merged, analysis_sample, panel) and the code that produced it
          is not in the package. Look inside the file's name, its variables if cheap
          to see (e.g. a CSV header), and how the reading script uses it.
+       - "restricted_simulated": the real input is confidential or licensed, and the
+         package ships a simulated/synthetic stand-in in its place.
+       - "restricted_access_documented": the real input is confidential or licensed
+         and not shipped (no stand-in); the README describes how to get it.
        - "unclear": cannot tell.
+       For the two restricted classes, set `access_detail`, judged against the REAL
+       data: "full" if an authorized researcher could rebuild the exact extract from
+       the README (identifiers such as tickers/RICs/series or variable codes, fields,
+       the query or sample definition, and the extraction date); "partial" if the
+       provider and series are named but the extract is not reproducible as
+       described; "none" if there is no usable access route. In `access_gaps` list
+       concretely what is missing (e.g. "no Bloomberg tickers or fields"), or null.
+       For all other classes set `access_detail` and `access_gaps` to null.
        In `source` name the original source it comes from if identifiable; in
        `citation` quote the README's citation/DOI/URL for it, or null. In
        `evidence` say concretely why (README section, script and what it does).
-    4. Reverse check: list in `sources_without_raw_input` each data source cited in
-       the README or named in data_sources.json for which the code has no raw input
-       (e.g. README cites the CPS with a DOI, but code starts from a merged panel).
+    4. Exclude from `inputs` any file whose producing code IS in the package (a
+       shipped intermediate, even if a step that writes it is skipped by default or
+       writes it through a path set in a config file): it is not a pipeline input.
+       Read the candidate producing script to confirm before excluding.
+    5. Reverse check: list in `sources_without_raw_input` each data source cited in
+       the README or named in data_sources.json for which the code has no input at
+       all (e.g. README cites the CPS with a DOI, but code starts from a merged
+       panel; or the paper names a source that no code reads). Do NOT list a source
+       that is already covered by an entry in `inputs` (including restricted and
+       simulated ones): its documentation is judged there, not here. Grep the code
+       for the source before listing it.
 
     Paths: report `file` relative to $pkg_dir. Do not run code. Do not invent
     citations, DOIs, or file contents you did not see. `summary`: 2-4 sentences
@@ -213,12 +270,11 @@ end
 """
     provenance_counts(inputs) -> Dict
 
-Counts per classification and per severity (`PROVENANCE_SEVERITY`).
+Counts per classification and per severity (`provenance_severity`).
 """
 function provenance_counts(inputs::AbstractVector)
     by_class = Dict(c => count(i -> i["classification"] == c, inputs) for c in PROVENANCE_CLASSES)
-    by_sev = Dict(s => sum(by_class[c] for c in PROVENANCE_CLASSES if PROVENANCE_SEVERITY[c] == s; init = 0)
-                  for s in ("OK", "Medium", "High"))
+    by_sev = Dict(s => count(i -> provenance_severity(i) == s, inputs) for s in ("OK", "Medium", "High"))
     return Dict("by_classification" => by_class, "by_severity" => by_sev, "n_inputs" => length(inputs))
 end
 
@@ -232,7 +288,7 @@ function render_provenance_report(result::AbstractDict)
     inputs = result["inputs"]
     unbacked = result["sources_without_raw_input"]
     counts = provenance_counts(inputs)
-    sev(i) = PROVENANCE_SEVERITY[i["classification"]]
+    sev(i) = provenance_severity(i)
 
     io = IOBuffer()
     println(io, "### Raw-Data Provenance\n")
@@ -243,8 +299,10 @@ function render_provenance_report(result::AbstractDict)
     model where it read the code. Treat findings as leads for the replicator.
     """)
     n_high = counts["by_severity"]["High"] + length(unbacked)
-    verdict = n_high > 0 ? "❌ $n_high issue(s): pipeline may start from derived or undocumented data." :
+    n_med = counts["by_severity"]["Medium"]
+    verdict = n_high > 0 ? "❌ $n_high high-severity issue(s): pipeline may start from derived or undocumented data." :
               isempty(inputs) ? "⚠️ No pipeline inputs identified: nothing was checked, review by hand." :
+              n_med > 0 ? "🟡 Starts from raw data, but $n_med input(s) have incomplete access documentation." :
               "✅ Pipeline appears to start from documented raw data."
     println(io, "**Verdict:** $verdict\n")
     println(io, result["summary"], "\n")
@@ -262,6 +320,10 @@ function render_provenance_report(result::AbstractDict)
         println(io, "$icon **`$(i["file"])`**$loc — $(i["classification"])")
         isnothing(i["source"]) || println(io, "- source: $(i["source"])")
         isnothing(i["citation"]) || println(io, "- citation: $(i["citation"])")
+        d = get(i, "access_detail", nothing)
+        isnothing(d) || println(io, "- access detail: $d")
+        g = get(i, "access_gaps", nothing)
+        isnothing(g) || println(io, "- missing: $g")
         println(io, "- $(i["evidence"])\n")
     end
 
@@ -270,13 +332,18 @@ function render_provenance_report(result::AbstractDict)
         println(io, "#### Inputs needing attention\n")
         foreach(item, high)
     end
+    med = filter(i -> sev(i) == "Medium", inputs)
+    if !isempty(med)
+        println(io, "#### Incomplete access documentation or unclear\n")
+        foreach(item, med)
+    end
     if !isempty(unbacked)
         println(io, "#### Cited sources with no raw input in the code\n")
         for u in unbacked
             println(io, "❌ **$(u["source"])** — $(u["issue"])\n")
         end
     end
-    rest = filter(i -> sev(i) != "High", inputs)
+    rest = filter(i -> sev(i) == "OK", inputs)
     if !isempty(rest)
         println(io, "#### Other inputs\n")
         foreach(item, rest)

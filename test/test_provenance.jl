@@ -81,7 +81,10 @@ end
     @test Set(keys(schema["properties"])) == Set(["inputs", "sources_without_raw_input", "summary"])
     props = schema["properties"]["inputs"]["items"]["properties"]
     @test Set(props["classification"]["enum"]) == Set(PackageScanner.PROVENANCE_CLASSES)
-    @test Set(keys(PackageScanner.PROVENANCE_SEVERITY)) == Set(PackageScanner.PROVENANCE_CLASSES)
+    @test Set(keys(PackageScanner.PROVENANCE_SEVERITY)) ∪ Set(PackageScanner.RESTRICTED_CLASSES) ==
+          Set(PackageScanner.PROVENANCE_CLASSES)
+    @test Set(props["access_detail"]["enum"]) == Set(["full", "partial", "none", nothing])
+    @test "access_gaps" in schema["properties"]["inputs"]["items"]["required"]
 end
 
 @testitem "provenance_prompt - names both dirs and the raw-data definition" begin
@@ -155,7 +158,7 @@ end
     @test c["n_inputs"] == 3
 
     r = PackageScanner.render_provenance_report(result)
-    @test occursin("❌ 2 issue(s)", r)
+    @test occursin("❌ 2 high-severity issue(s)", r)
     @test occursin("data/panel_clean.dta", r) && occursin("doi:10.1/cps", r)
     @test occursin("(not in package)", r)
     @test occursin("Cited sources with no raw input", r)
@@ -181,4 +184,38 @@ end
     r = PackageScanner.render_provenance_report(Dict("inputs" => [], "sources_without_raw_input" => [], "summary" => "x"))
     @test occursin("⚠️ No pipeline inputs identified", r)
     @test !occursin("✅", r)
+end
+
+@testitem "provenance_severity - restricted inputs graded by access_detail" begin
+    using PackageScanner
+    sev(c, d) = PackageScanner.provenance_severity(Dict("classification" => c, "access_detail" => d))
+    @test sev("restricted_simulated", "full") == "OK"
+    @test sev("restricted_simulated", "partial") == "Medium"
+    @test sev("restricted_access_documented", "none") == "High"
+    @test sev("restricted_access_documented", nothing) == "High"
+    @test sev("raw_cited", nothing) == "OK"
+    @test sev("derived_no_upstream", nothing) == "High"
+end
+
+@testitem "render_provenance_report - partial access gives yellow verdict and gaps" begin
+    using PackageScanner
+    i = Dict("file" => "data/bbg.dta", "in_package" => true, "classification" => "restricted_simulated",
+             "source" => "Bloomberg", "citation" => "Bloomberg L.P.", "access_detail" => "partial",
+             "access_gaps" => "no tickers or fields", "evidence" => "simulated stand-in")
+    r = PackageScanner.render_provenance_report(Dict("inputs" => [i], "sources_without_raw_input" => [], "summary" => "x"))
+    @test occursin("🟡 Starts from raw data, but 1 input(s)", r)
+    @test occursin("missing: no tickers or fields", r)
+    @test occursin("Incomplete access documentation", r)
+end
+
+@testitem "data_lineage - Stata local-macro tempfile is not a write of the data file" begin
+    using PackageScanner
+    mktempdir() do pkg
+        df = joinpath(pkg, "rssd_map.xlsx"); write(df, "x")
+        cf = joinpath(pkg, "a.do")
+        write(cf, "tempfile rssd_map\nimport excel \"rssd_map.xlsx\", clear\nsave `rssd_map', replace\n")
+        lin = PackageScanner.data_lineage([df], [cf])
+        @test isempty(lin[df].writers)
+        @test lin[df].readers == [cf]
+    end
 end
