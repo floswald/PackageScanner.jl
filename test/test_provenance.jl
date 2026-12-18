@@ -78,7 +78,7 @@ end
 @testitem "PROVENANCE_JSON_SCHEMA - parses, enum matches PROVENANCE_CLASSES" begin
     using PackageScanner, JSON
     schema = JSON.parse(PackageScanner.PROVENANCE_JSON_SCHEMA)
-    @test Set(keys(schema["properties"])) == Set(["inputs", "sources_without_raw_input", "summary"])
+    @test Set(keys(schema["properties"])) == Set(["inputs", "sources_without_raw_input", "imputation_statement", "summary"])
     props = schema["properties"]["inputs"]["items"]["properties"]
     @test Set(props["classification"]["enum"]) == Set(PackageScanner.PROVENANCE_CLASSES)
     @test Set(keys(PackageScanner.PROVENANCE_SEVERITY)) ∪ Set(PackageScanner.RESTRICTED_CLASSES) ==
@@ -203,7 +203,7 @@ end
              "source" => "Bloomberg", "citation" => "Bloomberg L.P.", "access_detail" => "partial",
              "access_gaps" => "no tickers or fields", "evidence" => "simulated stand-in")
     r = PackageScanner.render_provenance_report(Dict("inputs" => [i], "sources_without_raw_input" => [], "summary" => "x"))
-    @test occursin("🟡 Starts from raw data, but 1 input(s)", r)
+    @test occursin("🟡 Starts from raw data, but 1 item(s)", r)
     @test occursin("missing: no tickers or fields", r)
     @test occursin("Incomplete access documentation", r)
 end
@@ -251,4 +251,115 @@ end
 @testitem "provenance_prompt - one entry per dataset" begin
     using PackageScanner
     @test occursin("One entry per dataset, not per file", PackageScanner.provenance_prompt("/tmp/b", "/tmp/p"))
+end
+
+@testitem "PROVENANCE_JSON_SCHEMA - transcription block and imputation statement" begin
+    using PackageScanner, JSON
+    schema = JSON.parse(PackageScanner.PROVENANCE_JSON_SCHEMA)
+    item = schema["properties"]["inputs"]["items"]
+    @test "transcription" in item["required"]
+    t = item["properties"]["transcription"]
+    @test Set(t["type"]) == Set(["object", "null"])
+    @test Set(t["properties"]["archival_detail"]["enum"]) == Set(["full", "partial", "none"])
+    @test Set(t["properties"]["redistribution"]["enum"]) == Set(["allowed", "forbidden", "unstated"])
+    @test Set(t["properties"]["source_images"]["enum"]) == Set(["in_package", "external_deposit", "to_editor", "none"])
+    @test Set(t["properties"]["image_map"]["enum"]) == Set(["present", "absent"])
+    @test Set(t["required"]) == Set(["archival_detail", "redistribution", "source_images", "image_map", "gaps"])
+    imp = schema["properties"]["imputation_statement"]
+    @test "imputation_statement" in schema["required"]
+    @test Set(imp["properties"]["status"]["enum"]) == Set(["present_none", "present_some", "absent"])
+end
+
+@testitem "transcription_severity - images policy and archive identification" begin
+    using PackageScanner
+    ts(; a = "full", r = "allowed", s = "in_package", m = "present") = PackageScanner.transcription_severity(
+        Dict("archival_detail" => a, "redistribution" => r, "source_images" => s, "image_map" => m, "gaps" => nothing))
+    @test PackageScanner.transcription_severity(nothing) == "OK"
+    @test ts() == "OK"
+    @test ts(s = "external_deposit") == "OK"
+    @test ts(r = "forbidden", s = "to_editor") == "OK"
+    # sharing allowed or unstated: images must be public
+    @test ts(s = "to_editor") == "High"
+    @test ts(r = "unstated", s = "to_editor") == "High"
+    @test ts(r = "unstated", s = "in_package") == "OK"
+    # no images, or archive not identifiable
+    @test ts(r = "forbidden", s = "none") == "High"
+    @test ts(a = "none") == "High"
+    # medium
+    @test ts(a = "partial") == "Medium"
+    @test ts(m = "absent") == "Medium"
+    @test ts(a = "partial", s = "none") == "High"
+end
+
+@testitem "provenance_severity - worst of class and transcription" begin
+    using PackageScanner
+    t(s) = Dict("archival_detail" => "full", "redistribution" => "allowed", "source_images" => s,
+                "image_map" => "present", "gaps" => nothing)
+    sev = PackageScanner.provenance_severity
+    @test sev(Dict("classification" => "raw_generated", "transcription" => t("in_package"))) == "OK"
+    @test sev(Dict("classification" => "raw_generated", "transcription" => t("none"))) == "High"
+    @test sev(Dict("classification" => "raw_generated", "transcription" => nothing)) == "OK"
+    @test sev(Dict("classification" => "raw_generated")) == "OK"  # provenance.json from before the field
+    @test sev(Dict("classification" => "derived_no_upstream", "transcription" => t("in_package"))) == "High"
+    @test sev(Dict("classification" => "restricted_access_documented", "access_detail" => "full",
+                   "transcription" => merge(t("in_package"), Dict("image_map" => "absent")))) == "Medium"
+    @test PackageScanner.worst_severity("OK", "Medium") == "Medium"
+    @test PackageScanner.worst_severity("High", "Medium") == "High"
+end
+
+@testitem "imputation_severity - required only with transcribed inputs" begin
+    using PackageScanner
+    tr = Dict("archival_detail" => "full", "redistribution" => "allowed", "source_images" => "in_package",
+              "image_map" => "present", "gaps" => nothing)
+    with_t = [Dict("classification" => "raw_generated", "transcription" => tr)]
+    without_t = [Dict("classification" => "raw_cited", "transcription" => nothing)]
+    st(s) = Dict("status" => s, "variables" => nothing, "evidence" => "README 3")
+    imp = PackageScanner.imputation_severity
+    @test imp(Dict("inputs" => with_t, "imputation_statement" => st("absent"))) == "Medium"
+    @test imp(Dict("inputs" => with_t, "imputation_statement" => st("present_none"))) == "OK"
+    @test imp(Dict("inputs" => with_t, "imputation_statement" => st("present_some"))) == "OK"
+    @test imp(Dict("inputs" => without_t, "imputation_statement" => st("absent"))) == "OK"
+    @test imp(Dict("inputs" => with_t)) == "OK"  # provenance.json from before the field
+end
+
+@testitem "render_provenance_report - transcription details and imputation statement" begin
+    using PackageScanner
+    i = Dict("file" => "data/firms.dta", "in_package" => true, "classification" => "raw_generated",
+             "source" => "National Archives", "citation" => nothing, "access_detail" => nothing,
+             "access_gaps" => nothing, "evidence" => "README 2: transcribed balance sheets",
+             "transcription" => Dict("archival_detail" => "partial", "redistribution" => "unstated",
+                                     "source_images" => "none", "image_map" => "absent",
+                                     "gaps" => "no box identifiers; no images"))
+    res = Dict("inputs" => [i], "sources_without_raw_input" => [], "summary" => "x",
+               "imputation_statement" => Dict("status" => "absent", "variables" => nothing,
+                                              "evidence" => "README silent"))
+    r = PackageScanner.render_provenance_report(res)
+    @test occursin("❌ 1 high-severity issue(s)", r)
+    @test occursin("transcribed from documents: archive detail partial, redistribution unstated, source images none, image map absent", r)
+    @test occursin("archival gaps: no box identifiers; no images", r)
+    @test occursin("#### Imputation / simulation statement", r)
+    @test occursin("🟡 **absent** — README silent", r)
+
+    # images fine, only the imputation statement missing: yellow verdict counts it
+    i2 = merge(i, Dict("transcription" => Dict("archival_detail" => "full", "redistribution" => "allowed",
+                                                "source_images" => "in_package", "image_map" => "present",
+                                                "gaps" => nothing)))
+    r2 = PackageScanner.render_provenance_report(merge(res, Dict("inputs" => [i2])))
+    @test occursin("🟡 Starts from raw data, but 1 item(s)", r2)
+    # old provenance.json without the new fields still renders
+    old = Dict("inputs" => [Dict("file" => "a.csv", "in_package" => true, "classification" => "raw_cited",
+                                 "source" => nothing, "citation" => nothing, "evidence" => "e")],
+               "sources_without_raw_input" => [], "summary" => "x")
+    r3 = PackageScanner.render_provenance_report(old)
+    @test occursin("✅ Pipeline appears to start", r3)
+    @test !occursin("Imputation / simulation", r3)
+end
+
+@testitem "provenance_prompt - transcription and imputation steps" begin
+    using PackageScanner
+    p = PackageScanner.provenance_prompt("/tmp/b", "/tmp/p")
+    @test occursin("AUTHORS transcribed or hand-collected", p)
+    @test occursin("external_deposit", p) && occursin("to_editor", p)
+    @test occursin("image_map", p)
+    @test occursin("silence is \"absent\", never \"present_none\"", p)
 end
