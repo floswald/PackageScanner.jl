@@ -410,6 +410,28 @@ function provenance_counts(inputs::AbstractVector)
 end
 
 """
+    provenance_totals(result) -> Dict
+
+Issue counts for the whole stage, as the report's verdict uses them: per-input
+severities (`provenance_counts`) plus the package-level findings, each counted
+once: cited sources with no raw input (High), the imputation statement
+(`imputation_severity`) and random draws in construction code
+(`rng_construction_severity`). Keys `"High"`, `"Medium"`, plus the parts
+(`"inputs"`, `"unbacked_sources"`, `"imputation"`, `"rng"`).
+"""
+function provenance_totals(result::AbstractDict)
+    c = provenance_counts(result["inputs"])["by_severity"]
+    n_unbacked = length(result["sources_without_raw_input"])
+    imp, rng = imputation_severity(result), rng_construction_severity(result)
+    pkg = (imp, rng)
+    return Dict(
+        "High" => c["High"] + n_unbacked + count(==("High"), pkg),
+        "Medium" => c["Medium"] + count(==("Medium"), pkg),
+        "inputs" => c, "unbacked_sources" => n_unbacked, "imputation" => imp, "rng" => rng,
+    )
+end
+
+"""
     render_provenance_report(result) -> String
 
 Markdown report: caveats, verdict line, counts, high-severity inputs first,
@@ -429,13 +451,12 @@ function render_provenance_report(result::AbstractDict)
     from a string-matching map of which code reads/writes each file, corrected by the
     model where it read the code. Treat findings as leads for the replicator.
     """)
-    imp_sev = imputation_severity(result)
-    rng_sev = rng_construction_severity(result)
-    n_high = counts["by_severity"]["High"] + length(unbacked) + (rng_sev == "High" ? 1 : 0)
-    n_med = counts["by_severity"]["Medium"] + (imp_sev == "Medium" ? 1 : 0) + (rng_sev == "Medium" ? 1 : 0)
-    verdict = n_high > 0 ? "❌ $n_high high-severity issue(s): pipeline may start from derived or undocumented data." :
+    totals = provenance_totals(result)
+    imp_sev, rng_sev = totals["imputation"], totals["rng"]
+    n_high, n_med = totals["High"], totals["Medium"]
+    verdict = n_high > 0 ? "❌ $n_high high-severity issue(s): see the sections below." :
               isempty(inputs) ? "⚠️ No pipeline inputs identified: nothing was checked, review by hand." :
-              n_med > 0 ? "🟡 Starts from raw data, but $n_med item(s) have incomplete documentation." :
+              n_med > 0 ? "🟡 No high-severity issue, but $n_med item(s) need review." :
               "✅ Pipeline appears to start from documented raw data."
     println(io, "**Verdict:** $verdict\n")
     println(io, result["summary"], "\n")
@@ -485,9 +506,13 @@ function render_provenance_report(result::AbstractDict)
     end
     if rng_sev != "OK"
         println(io, "#### Random-number calls in code that writes data\n")
+        imp = get(result, "imputation_statement", nothing)
+        disclosed = imp isa AbstractDict && imp["status"] == "present_some"
         println(io, rng_sev == "High" ?
-            "❌ Scripts that save data files draw random numbers, and the README discloses no imputed or simulated values. Check whether these draws end up in data presented as measured.\n" :
-            "🟡 Scripts that save data files draw random numbers; the README discloses some imputed or simulated values. Check that the disclosure covers these draws.\n")
+            "❌ Scripts that build intermediate data files draw random numbers, but the README states that no values are imputed or simulated. Check whether these draws end up in data presented as measured.\n" :
+            disclosed ?
+            "🟡 Scripts that build intermediate data files draw random numbers; the README discloses some imputed or simulated values. Check that the disclosure covers these draws.\n" :
+            "🟡 Scripts that build intermediate data files draw random numbers, and the README says nothing about imputed or simulated values. Check whether the draws are estimation (e.g. simulated moments) or end up in data presented as measured.\n")
         for f in result["rng_in_construction"]
             println(io, "- **`$(f["script"])`** writes $(join(("`$w`" for w in f["writes"]), ", "))")
             for c in f["calls"]

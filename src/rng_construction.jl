@@ -99,13 +99,17 @@ end
 """
     rng_in_construction(lineage, pkg_root) -> Vector{Dict}
 
-For every code file that writes at least one data file in `lineage` (from
-`data_lineage`) and contains random-number calls: `script` and `writes`
-(paths relative to `pkg_root`) and `calls` (`line`, `code`). Sorted by script.
+For every code file that writes an INTERMEDIATE data file in `lineage` (from
+`data_lineage`: one that another code file reads) and contains random-number
+calls: `script` and `writes` (those intermediates, relative to `pkg_root`) and
+`calls` (`line`, `code`). Sorted by script. Files a script writes that no
+other script reads are outputs (bootstrap draws, estimates, simulated
+moments), not data construction, and are ignored.
 """
 function rng_in_construction(lineage::AbstractDict, pkg_root::AbstractString)
     writes = Dict{String, Vector{String}}()
     for (df, rw) in lineage, cf in rw.writers
+        any(!=(cf), rw.readers) || continue
         push!(get!(writes, cf, String[]), relpath(df, pkg_root))
     end
     out = Dict{String, Any}[]
@@ -139,17 +143,17 @@ end
 """
     rng_construction_severity(result) -> String
 
-"OK" when no data-writing script draws random numbers (or the field is
-missing or `nothing`); "Medium" when some do and the README discloses
-imputed/simulated values (`imputation_statement.status == "present_some"`:
-check that the disclosure covers them); "High" otherwise: random draws in
-code that writes data, with no disclosure or a statement that nothing is
-simulated.
+"OK" when no script that builds an intermediate data file draws random
+numbers (or the field is missing or `nothing`). "High" only on a
+contradiction: such draws, and a README stating that no values are imputed or
+simulated (`imputation_statement.status == "present_none"`). "Medium"
+otherwise (README silent, or it discloses some simulated values): a lead to
+check, since simulation-based estimation also builds intermediates from draws.
 """
 function rng_construction_severity(result::AbstractDict)
     f = get(result, "rng_in_construction", nothing)
     (isnothing(f) || isempty(f)) && return "OK"
     imp = get(result, "imputation_statement", nothing)
-    disclosed = imp isa AbstractDict && imp["status"] == "present_some"
-    return disclosed ? "Medium" : "High"
+    contradiction = imp isa AbstractDict && imp["status"] == "present_none"
+    return contradiction ? "High" : "Medium"
 end

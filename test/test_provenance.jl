@@ -203,7 +203,7 @@ end
              "source" => "Bloomberg", "citation" => "Bloomberg L.P.", "access_detail" => "partial",
              "access_gaps" => "no tickers or fields", "evidence" => "simulated stand-in")
     r = PackageScanner.render_provenance_report(Dict("inputs" => [i], "sources_without_raw_input" => [], "summary" => "x"))
-    @test occursin("🟡 Starts from raw data, but 1 item(s)", r)
+    @test occursin("🟡 No high-severity issue, but 1 item(s) need review", r)
     @test occursin("missing: no tickers or fields", r)
     @test occursin("Incomplete access documentation", r)
 end
@@ -345,7 +345,7 @@ end
                                                 "source_images" => "in_package", "image_map" => "present",
                                                 "gaps" => nothing)))
     r2 = PackageScanner.render_provenance_report(merge(res, Dict("inputs" => [i2])))
-    @test occursin("🟡 Starts from raw data, but 1 item(s)", r2)
+    @test occursin("🟡 No high-severity issue, but 1 item(s) need review", r2)
     # old provenance.json without the new fields still renders
     old = Dict("inputs" => [Dict("file" => "a.csv", "in_package" => true, "classification" => "raw_cited",
                                  "source" => nothing, "citation" => nothing, "evidence" => "e")],
