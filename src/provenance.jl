@@ -205,7 +205,10 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
       instruments or collection code.
 
     Steps:
-    1. Find and read the README (any format) in the package.
+    1. Find and read the README (any format) in the package. It may be a PDF or Word
+       file with another name (e.g. *descriptions*, *data_availability*, *read_me*),
+       and there may be several: read every documentation file before concluding
+       that the package has no README.
     2. Determine the pipeline inputs: every ROOT in data-lineage.md, plus data files
        the code loads that are NOT in the package (restricted or to-be-downloaded
        data; grep the main/master script and the scripts that read ROOTs). Correct
@@ -266,10 +269,13 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
        simulated ones): its documentation is judged there, not here. Grep the code
        for the source before listing it.
 
-    6. Transcribed data. For each input that the AUTHORS transcribed or hand-collected
-       from documents (archives, court records, newspapers, firm reports, administrative
-       forms, historical publications), fill `transcription`; for every other input set
-       it to null (including a dataset someone else transcribed that the authors cite).
+    6. Transcribed data. For each input whose underlying source the AUTHORS transcribed,
+       digitized or hand-collected from documents (archives, court records, newspapers,
+       firm reports, balance sheets, administrative forms, historical publications),
+       fill `transcription`, WHATEVER its classification: a derived file built from
+       author-digitized records (e.g. `derived_no_upstream`) gets it too. For every
+       other input set it to null (including a dataset someone else transcribed that
+       the authors cite).
        - `archival_detail`: "full" = the README names the archive or institution and
          the collection, with box/folder/file (or equivalent) identifiers, so a
          researcher could find the documents; "partial" = archive or collection named
@@ -524,7 +530,7 @@ function render_provenance_report(result::AbstractDict)
     imp = get(result, "imputation_statement", nothing)
     if imp isa AbstractDict
         println(io, "#### Imputation / simulation statement\n")
-        icon = imp_sev == "Medium" ? "🟡" : "✅"
+        icon = imp_sev == "Medium" ? "🟡" : (imp["status"] == "absent" ? "ℹ️" : "✅")
         vars = isnothing(imp["variables"]) ? "" : " ($(imp["variables"]))"
         println(io, "$icon **$(imp["status"])**$vars — $(imp["evidence"])\n")
     end

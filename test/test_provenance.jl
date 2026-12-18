@@ -358,8 +358,27 @@ end
 @testitem "provenance_prompt - transcription and imputation steps" begin
     using PackageScanner
     p = PackageScanner.provenance_prompt("/tmp/b", "/tmp/p")
-    @test occursin("AUTHORS transcribed or hand-collected", p)
+    @test occursin("AUTHORS transcribed,", p)
     @test occursin("external_deposit", p) && occursin("to_editor", p)
     @test occursin("image_map", p)
     @test occursin("silence is \"absent\", never \"present_none\"", p)
+end
+
+@testitem "provenance_prompt - README in any format, transcription regardless of class" begin
+    using PackageScanner
+    p = PackageScanner.provenance_prompt("/tmp/b", "/tmp/p")
+    @test occursin("*descriptions*", p)
+    @test occursin("before concluding", p)
+    @test occursin("WHATEVER its classification", p)
+    @test occursin("derived file built from", p)
+end
+
+@testitem "render_provenance_report - absent statement not required is info, not a pass" begin
+    using PackageScanner
+    i = Dict("file" => "a.csv", "in_package" => true, "classification" => "raw_cited", "source" => nothing,
+             "citation" => "doi:x", "evidence" => "e", "transcription" => nothing)
+    r = PackageScanner.render_provenance_report(Dict("inputs" => [i], "sources_without_raw_input" => [], "summary" => "x",
+        "imputation_statement" => Dict("status" => "absent", "variables" => nothing, "evidence" => "silent")))
+    @test occursin("ℹ️ **absent**", r)
+    @test !occursin("✅ **absent**", r)
 end
