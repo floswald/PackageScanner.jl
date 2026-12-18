@@ -374,7 +374,10 @@ end
 Run the provenance stage on the package at `pkg_dir` (must be the COMPLETE
 package with data files, not a .gitignore-filtered checkout) using the
 precheck outputs in `gen_dir`. Returns
-`(result = <structured_output>, cost_usd = <reported cost>)`.
+`(result = <structured_output>, cost_usd = <reported cost>)`, with the
+deterministic `scan_rng_construction(pkg_dir)` added to `result` as
+`rng_in_construction` (`nothing` if that scan fails; the paid call's result
+is kept).
 """
 function run_claude_provenance(pkg_dir::String, gen_dir::String; effort::String = "medium")
     bundle_dir = mktempdir()
@@ -382,7 +385,14 @@ function run_claude_provenance(pkg_dir::String, gen_dir::String; effort::String 
         write_provenance_bundle(bundle_dir, gen_dir)
         parsed = run_claude_json(build_provenance_cmd(bundle_dir, abspath(pkg_dir); effort = effort))
         check_inputs(parsed, count_roots(read(joinpath(bundle_dir, "data-lineage.md"), String)))
-        return (result = parsed["structured_output"], cost_usd = get(parsed, "total_cost_usd", missing))
+        result = parsed["structured_output"]
+        result["rng_in_construction"] = try
+            scan_rng_construction(pkg_dir)
+        catch e
+            @warn "random-number scan of construction code failed: $e"
+            nothing
+        end
+        return (result = result, cost_usd = get(parsed, "total_cost_usd", missing))
     finally
         rm(bundle_dir; recursive = true, force = true)
     end
@@ -420,8 +430,9 @@ function render_provenance_report(result::AbstractDict)
     model where it read the code. Treat findings as leads for the replicator.
     """)
     imp_sev = imputation_severity(result)
-    n_high = counts["by_severity"]["High"] + length(unbacked)
-    n_med = counts["by_severity"]["Medium"] + (imp_sev == "Medium" ? 1 : 0)
+    rng_sev = rng_construction_severity(result)
+    n_high = counts["by_severity"]["High"] + length(unbacked) + (rng_sev == "High" ? 1 : 0)
+    n_med = counts["by_severity"]["Medium"] + (imp_sev == "Medium" ? 1 : 0) + (rng_sev == "Medium" ? 1 : 0)
     verdict = n_high > 0 ? "❌ $n_high high-severity issue(s): pipeline may start from derived or undocumented data." :
               isempty(inputs) ? "⚠️ No pipeline inputs identified: nothing was checked, review by hand." :
               n_med > 0 ? "🟡 Starts from raw data, but $n_med item(s) have incomplete documentation." :
@@ -471,6 +482,19 @@ function render_provenance_report(result::AbstractDict)
         for u in unbacked
             println(io, "❌ **$(u["source"])** — $(u["issue"])\n")
         end
+    end
+    if rng_sev != "OK"
+        println(io, "#### Random-number calls in code that writes data\n")
+        println(io, rng_sev == "High" ?
+            "❌ Scripts that save data files draw random numbers, and the README discloses no imputed or simulated values. Check whether these draws end up in data presented as measured.\n" :
+            "🟡 Scripts that save data files draw random numbers; the README discloses some imputed or simulated values. Check that the disclosure covers these draws.\n")
+        for f in result["rng_in_construction"]
+            println(io, "- **`$(f["script"])`** writes $(join(("`$w`" for w in f["writes"]), ", "))")
+            for c in f["calls"]
+                println(io, "  - line $(c["line"]): `$(c["code"])`")
+            end
+        end
+        println(io)
     end
     imp = get(result, "imputation_statement", nothing)
     if imp isa AbstractDict
