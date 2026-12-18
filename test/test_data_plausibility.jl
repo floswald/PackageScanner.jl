@@ -321,3 +321,169 @@ end
     results = PackageScanner.data_plausibility_audit(["/nonexistent/file.csv"], out)
     @test results["/nonexistent/file.csv"]["status"] == "load_failed"
 end
+
+@testitem "excess_kurtosis - uniform near -1.2, normal near 0" begin
+    using Random
+    rng = Xoshiro(1)
+    @test isapprox(PackageScanner.excess_kurtosis(rand(rng, 100_000)), -1.2; atol = 0.03)
+    @test isapprox(PackageScanner.excess_kurtosis(randn(rng, 100_000)), 0.0; atol = 0.1)
+end
+
+@testitem "round_bound - finds the roundest value on the outer side" begin
+    rb = PackageScanner.round_bound
+    @test rb(0.030002, 1e-5, :lo) == (0.03, 1)
+    @test rb(0.084999, 1e-5, :hi) == (0.085, 2)
+    @test rb(2.0001, 2e-4, :lo) == (2.0, 1)
+    @test rb(0.0, 1e-5, :lo) == (0.0, 1)
+    # the round value must lie outside the sample: 0.03 is below 0.0300024
+    @test rb(0.0300024, 1e-5, :hi)[2] > 2
+    # 0.0317 is 3 significant digits, not 1 or 2
+    @test rb(0.031701, 1e-5, :lo) == (0.0317, 3)
+end
+
+@testitem "uniform_on_round_bounds - flags runiform(.03, .085)" begin
+    using Random
+    x = 0.03 .+ 0.055 .* rand(Xoshiro(2), 20_000)
+    r = PackageScanner.uniform_on_round_bounds(x)
+    @test r.flag
+    @test r.lo == 0.03 && r.hi == 0.085
+    @test r.sig == 2
+end
+
+@testitem "uniform_on_round_bounds - uniform on non-round bounds is not flagged" begin
+    using Random
+    x = 0.0317 .+ (0.0862 - 0.0317) .* rand(Xoshiro(3), 20_000)
+    r = PackageScanner.uniform_on_round_bounds(x)
+    @test !isnothing(r)
+    @test r.sig > 2
+    @test !r.flag
+end
+
+@testitem "uniform_on_round_bounds - non-uniform shapes are not flagged" begin
+    using Random
+    rng = Xoshiro(4)
+    @test isnothing(PackageScanner.uniform_on_round_bounds(exp.(randn(rng, 20_000))))   # lognormal
+    @test isnothing(PackageScanner.uniform_on_round_bounds(5 .+ randn(rng, 20_000)))     # normal
+    # bimodal at round bounds: kurtosis far from -1.2
+    @test isnothing(PackageScanner.uniform_on_round_bounds(vcat(fill(0.1, 5000) .+ 1e-3rand(rng, 5000), fill(0.2, 5000) .- 1e-3rand(rng, 5000))))
+end
+
+@testitem "uniform_on_round_bounds - ids and years are skipped by the unique-share filter" begin
+    # kurtosis of 1:n and of evenly spread years is about -1.2, bounds are round
+    @test isnothing(PackageScanner.uniform_on_round_bounds(repeat(1:1000, 10)))
+    @test isnothing(PackageScanner.uniform_on_round_bounds(repeat(1940:1950, 1000)))
+    # a cross-section id 1:n is unique, flat and round-bounded: the integer filter drops it
+    @test isnothing(PackageScanner.uniform_on_round_bounds(1:20_000))
+end
+
+@testitem "uniform_on_round_bounds - too few values or missings handled" begin
+    using Random
+    x = 0.1 .+ 0.1 .* rand(Xoshiro(5), 100)
+    @test isnothing(PackageScanner.uniform_on_round_bounds(x))
+    rng = Xoshiro(6)
+    y = Union{Missing,Float64}[0.1 + 0.1rand(rng) for _ in 1:5000]
+    y[1:100] .= missing
+    r = PackageScanner.uniform_on_round_bounds(y)
+    @test r.n == 4900 && r.flag
+end
+
+@testitem "uniform_columns / uniform_ratios - finds x = y * runiform(a, b)" begin
+    using Random, DataFrames
+    rng = Xoshiro(7)
+    n = 20_000
+    capital = exp.(16 .+ randn(rng, n))
+    df = DataFrame(
+        id = 1:n,
+        capital = capital,
+        current_assets = capital .* (0.1 .+ 0.1 .* rand(rng, n)),      # fabricated
+        sales = capital .* exp.(0.3 .* randn(rng, n)),                  # genuine-looking
+        share = 0.03 .+ 0.055 .* rand(rng, n),                          # fabricated column
+    )
+    ucols = PackageScanner.uniform_columns(df)
+    @test collect(keys(ucols)) == ["share"]
+
+    hits = PackageScanner.uniform_ratios(df; skip = collect(keys(ucols)))
+    @test length(hits) == 1
+    @test hits[1]["numerator"] == "current_assets"
+    @test hits[1]["denominator"] == "capital"
+    @test (hits[1]["lo"], hits[1]["hi"]) == (0.1, 0.2)
+end
+
+@testitem "uniform_ratios - flat columns (draws, ids) are not used as numerators" begin
+    using Random, DataFrames
+    rng = Xoshiro(8)
+    n = 5_000
+    df = DataFrame(share = 0.03 .+ 0.055 .* rand(rng, n),        # already a flat draw
+                   cluster = Float64.(shuffle(rng, 1:n)),          # flat id
+                   ln_x = 10 .+ 1e-6 .* randn(rng, n))             # near-constant denominator
+    # share / ln_x and cluster / ln_x would both look uniform on round bounds
+    @test isempty(PackageScanner.uniform_ratios(df))
+end
+
+@testitem "uniform_ratios - skip excludes named columns" begin
+    using Random, DataFrames
+    rng = Xoshiro(10)
+    n = 5_000
+    capital = exp.(16 .+ randn(rng, n))
+    df = DataFrame(capital = capital, current_assets = capital .* (0.1 .+ 0.1 .* rand(rng, n)))
+    @test length(PackageScanner.uniform_ratios(df)) == 1
+    @test isempty(PackageScanner.uniform_ratios(df; skip = ["capital"]))
+end
+
+@testitem "uniform_ratios - rescaled twins are folded into one finding" begin
+    using Random, DataFrames
+    rng = Xoshiro(9)
+    n = 10_000
+    capital = exp.(16 .+ randn(rng, n))
+    ca = capital .* (0.1 .+ 0.1 .* rand(rng, n))
+    deflator = rand(rng, [10.7, 12.0, 18.5], n)
+    df = DataFrame(capital = capital, current_assets = ca,
+                   capital_book = capital ./ deflator, current_assets_book = ca ./ deflator)
+    hits = PackageScanner.uniform_ratios(df)
+    @test length(hits) == 1
+    @test hits[1]["aliases"] == ["current_assets_book / capital_book"]
+end
+
+@testitem "render_uniform_section - lists hits, states blind spots, says none found" begin
+    hit = Dict("status" => "ok",
+        "uniform_columns" => Dict("share_x" =>
+            (n = 40000, lo = 0.03, hi = 0.085, sig = 2, ks = 0.75, kurtosis = -1.2, flag = true)),
+        "uniform_ratios" => [Dict{String,Any}("numerator" => "current_assets", "denominator" => "capital",
+            "aliases" => ["current_assets_book / capital_book"], "n" => 100000, "lo" => 0.1, "hi" => 0.2,
+            "sig" => 1, "ks" => 0.45, "kurtosis" => -1.2)])
+    io = IOBuffer()
+    PackageScanner.render_uniform_section(io, Dict("panel.dta" => hit))
+    s = String(take!(io))
+    @test occursin("`share_x` ~ U(0.03, 0.085)", s)
+    @test occursin("`current_assets / capital` ~ U(0.1, 0.2)", s)
+    @test occursin("same ratio as `current_assets_book / capital_book`", s)
+    @test occursin("does **not** catch", s)
+    @test occursin("treatment assignment", s)
+    @test !occursin("None found.", s)
+
+    io = IOBuffer()
+    PackageScanner.render_uniform_section(io, Dict("clean.dta" => Dict("status" => "ok")))
+    @test occursin("None found.", String(take!(io)))
+end
+
+@testitem "synthetic-draw screen - live fixture cases" tags=[:skipci, :fixtures] begin
+    # Live cases are kept outside the repo: set JPE_FIXTURES to a folder holding
+    # stage_e_cases.toml. Each [[case]] has `file` (relative to JPE_FIXTURES),
+    # `columns` and `ratios` ("numerator / denominator"): the EXACT set of
+    # findings expected, so a new false positive fails the test as surely as a
+    # miss. Real packages and their findings stay out of this public repo.
+    using TOML
+    fixtures = get(ENV, "JPE_FIXTURES", "")
+    spec = joinpath(fixtures, "stage_e_cases.toml")
+    if isempty(fixtures) || !isfile(spec)
+        @test_skip "JPE_FIXTURES/stage_e_cases.toml not found"
+    else
+        for case in TOML.parsefile(spec)["case"]
+            data = PackageScanner.load_full_data(joinpath(fixtures, case["file"]))
+            ucols = PackageScanner.uniform_columns(data)
+            @test Set(keys(ucols)) == Set(case["columns"])
+            hits = PackageScanner.uniform_ratios(data; skip = collect(keys(ucols)))
+            @test Set("$(h["numerator"]) / $(h["denominator"])" for h in hits) == Set(case["ratios"])
+        end
+    end
+end

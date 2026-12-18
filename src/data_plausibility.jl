@@ -440,6 +440,232 @@ function chi_square_gof_normal(values; nbins::Int = 10, p_threshold::Real = 0.01
     return (statistic = statistic, df = df, p_lower = p_lower, flag = p_lower < p_threshold)
 end
 
+# --- Synthetic-draw screen: uniform on round bounds (issue #23) --
+#
+# Seed-free: does not try to recover a generator or seed (that is rngdetect's
+# job, JPE.jl#75). It looks for the shape a fabricator leaves when they type
+# `runiform(.03, .085)` or `capital * runiform(.1, .2)`: a continuous
+# variable (or a ratio of two) that is flat between two bounds with one or
+# two significant digits. Real economic variables are almost never exactly
+# uniform, and never exactly uniform between such bounds.
+#
+# Known blind spots (also printed in the report): draws applied to only a
+# subset of rows (the column is then a mixture), normal or other non-uniform
+# draws, sums of draws (Irwin-Hall), additive `X + U` constructions, and
+# per-unit values repeated across panel years (they fail the unique-share
+# filter).
+
+const UNIFORM_MIN_N = 500           # fewer values: too little power, skip
+const UNIFORM_MIN_UNIQUE_SHARE = 0.5  # drops ids, years, codes, panel-repeated values
+const UNIFORM_MAX_KS = 2.0          # sqrt(n) * KS distance; null 1% point is ~1.63
+const UNIFORM_KURTOSIS_WINDOW = (-1.35, -1.05)  # cheap prefilter; uniform is -1.2
+const ROUND_MAX_SIG = 2             # bounds like .03, .085, 0.45, 10, 20
+const ROUND_SLACK_GAPS = 8          # tolerance for extreme vs true bound, in range/n
+
+"""
+    excess_kurtosis(x::AbstractVector{<:Real}) -> Float64
+
+Population excess kurtosis `m4 / m2^2 - 3`. `-1.2` for a uniform
+distribution, `0` for a normal one. `NaN` for a constant vector.
+"""
+function excess_kurtosis(x::AbstractVector{<:Real})
+    mu = Statistics.mean(x)
+    m2 = Statistics.mean(v -> (v - mu)^2, x)
+    m4 = Statistics.mean(v -> (v - mu)^4, x)
+    return m4 / m2^2 - 3
+end
+
+"""
+    round_bound(v, slack, side) -> Union{Tuple{Float64,Int},Nothing}
+
+The value with the fewest significant digits (1 to 6) lying on the outer
+side of `v` (`side = :lo`: at or below; `:hi`: at or above) and within
+`slack` of it, returned as `(bound, significant_digits)`. `nothing` if no
+such value exists with up to 6 digits. `0` counts as one digit.
+"""
+function round_bound(v::Real, slack::Real, side::Symbol)
+    v == 0 && return (0.0, 1)
+    for sig in 1:6
+        q = exp10(floor(Int, log10(abs(v))) - sig + 1)
+        r = side === :lo ? floor(v / q) * q : ceil(v / q) * q
+        abs(r - v) <= slack && return (round(r; sigdigits = sig), sig)
+    end
+    return nothing
+end
+
+"""
+    ks_uniform(sorted_u::AbstractVector{<:Real}) -> Float64
+
+Kolmogorov-Smirnov distance between the sorted sample `sorted_u` (already
+mapped to `[0, 1]`) and the standard uniform CDF.
+"""
+function ks_uniform(sorted_u::AbstractVector{<:Real})
+    n = length(sorted_u)
+    d = 0.0
+    for (i, u) in enumerate(sorted_u)
+        u = clamp(u, 0.0, 1.0)
+        d = max(d, i / n - u, u - (i - 1) / n)
+    end
+    return d
+end
+
+"""
+    uniform_on_round_bounds(values; min_n, max_ks, max_sig) -> Union{NamedTuple,Nothing}
+
+Test whether `values` look like draws from `U(a, b)` with round `a`, `b`.
+Missing and non-finite entries are dropped. Returns `nothing` when the
+test does not apply: fewer than `min_n` values, fewer than
+`UNIFORM_MIN_UNIQUE_SHARE` of them distinct (years, categorical codes,
+per-unit values repeated across a panel), all values integer (row ids
+`1:n`, which are exactly uniform on round bounds; `runiform` never yields
+integers), a constant sample, or an excess
+kurtosis outside `UNIFORM_KURTOSIS_WINDOW` (far from uniform -- a cheap
+prefilter so the ratio screen stays fast).
+
+Otherwise returns `(n, lo, hi, sig, ks, kurtosis, flag)`: `lo`/`hi` are
+the roundest bounds within `ROUND_SLACK_GAPS * range / n` of the sample's
+min/max (or the raw min/max if none is found), `sig` the larger of their
+significant-digit counts, `ks` the `sqrt(n)`-scaled KS distance from
+`U(lo, hi)`. `flag` requires BOTH `sig <= max_sig` and `ks < max_ks`:
+flatness alone is not the signal, flatness between typed-in bounds is.
+"""
+function uniform_on_round_bounds(
+    values;
+    min_n::Int = UNIFORM_MIN_N,
+    max_ks::Real = UNIFORM_MAX_KS,
+    max_sig::Int = ROUND_MAX_SIG,
+)
+    x = Float64[v for v in values if !ismissing(v) && v isa Real && isfinite(v)]
+    n = length(x)
+    n < min_n && return nothing
+    lo, hi = extrema(x)
+    hi > lo || return nothing
+    k = excess_kurtosis(x)
+    UNIFORM_KURTOSIS_WINDOW[1] <= k <= UNIFORM_KURTOSIS_WINDOW[2] || return nothing
+    all(isinteger, x) && return nothing
+    length(unique(x)) < UNIFORM_MIN_UNIQUE_SHARE * n && return nothing
+
+    slack = ROUND_SLACK_GAPS * (hi - lo) / n
+    rl = round_bound(lo, slack, :lo)
+    rh = round_bound(hi, slack, :hi)
+    blo, slo = isnothing(rl) ? (lo, 99) : rl
+    bhi, shi = isnothing(rh) ? (hi, 99) : rh
+    sig = max(slo, shi)
+
+    sort!(x)
+    ks = sqrt(n) * ks_uniform((x .- blo) ./ (bhi - blo))
+    return (n = n, lo = blo, hi = bhi, sig = sig, ks = ks, kurtosis = k,
+            flag = sig <= max_sig && ks < max_ks)
+end
+
+"""
+    numeric_columns(data::AbstractDataFrame) -> Vector{Pair{String,Vector{Float64}}}
+
+Every column whose non-missing entries are all `Real`, as a `Float64`
+vector with `NaN` for missing -- the shape the uniform screens work on.
+"""
+function numeric_columns(data::AbstractDataFrame)
+    out = Pair{String,Vector{Float64}}[]
+    for c in names(data)
+        col = data[!, c]
+        nm = filter(!ismissing, col)
+        (!isempty(nm) && all(v -> v isa Real, nm)) || continue
+        push!(out, String(c) => Float64[ismissing(v) ? NaN : Float64(v) for v in col])
+    end
+    return out
+end
+
+"""
+    uniform_columns(data::AbstractDataFrame; kwargs...) -> Dict{String,NamedTuple}
+
+Test 1 of the synthetic-draw screen: every numeric column on which
+`uniform_on_round_bounds` sets `flag`. `kwargs` are forwarded.
+"""
+function uniform_columns(data::AbstractDataFrame; kwargs...)
+    out = Dict{String,NamedTuple}()
+    for (c, v) in numeric_columns(data)
+        r = uniform_on_round_bounds(v; kwargs...)
+        !isnothing(r) && r.flag && (out[c] = r)
+    end
+    return out
+end
+
+"""
+    uniform_ratios(data::AbstractDataFrame; skip = String[], alias_rtol = 1e-4, kwargs...)
+
+Test 4 of the synthetic-draw screen: for every ordered pair `(a, b)` of
+continuous numeric columns (see `uniform_on_round_bounds` for the
+filters), test `a / b` on the rows where both are strictly positive --
+the signature of `a = b * runiform(lo, hi)`.
+
+Two deduplication rules keep the report readable:
+- columns that are themselves flat (excess kurtosis inside
+  `UNIFORM_KURTOSIS_WINDOW`: ids, cluster codes, draws test 1 already
+  flagged) and columns in `skip` are not used: a flat column divided by a
+  near-constant one is itself near-flat and adds nothing.
+- pairs whose ratio vectors coincide (within `alias_rtol`, on the same
+  rows) are one finding: the second is listed under `aliases`. This folds
+  rescaled twins such as `x` and `x_book` (`x` deflated); `alias_rtol`
+  allows for float32 storage.
+
+Returns a vector of `Dict`s with `numerator`, `denominator`, `aliases`
+(vector of `"a / b"` strings) and the `uniform_on_round_bounds` fields.
+"""
+function uniform_ratios(
+    data::AbstractDataFrame;
+    skip::Vector{String} = String[],
+    alias_rtol::Real = 1e-4,
+    kwargs...,
+)
+    min_n = get(kwargs, :min_n, UNIFORM_MIN_N)
+    cols = filter(numeric_columns(data)) do (c, v)
+        c in skip && return false
+        f = filter(isfinite, v)
+        length(f) >= min_n || return false
+        length(unique(f)) >= UNIFORM_MIN_UNIQUE_SHARE * length(f) || return false
+        # a column that is itself flat (an id or cluster code, a flagged draw)
+        # stays flat when divided by a near-constant one: skip it
+        k = excess_kurtosis(f)
+        !(UNIFORM_KURTOSIS_WINDOW[1] <= k <= UNIFORM_KURTOSIS_WINDOW[2])
+    end
+
+    hits = Dict{String,Any}[]
+    ratio_vecs = Vector{Vector{Float64}}()
+    for (a, va) in cols, (b, vb) in cols
+        a == b && continue
+        r = [(x > 0 && y > 0) ? x / y : NaN for (x, y) in zip(va, vb)]
+        res = uniform_on_round_bounds(r; kwargs...)
+        (isnothing(res) || !res.flag) && continue
+
+        alias_of = findfirst(rv -> same_ratio(rv, r, alias_rtol), ratio_vecs)
+        if !isnothing(alias_of)
+            push!(hits[alias_of]["aliases"], "$a / $b")
+            continue
+        end
+        push!(ratio_vecs, r)
+        push!(hits, Dict{String,Any}(
+            "numerator" => a, "denominator" => b, "aliases" => String[],
+            "n" => res.n, "lo" => res.lo, "hi" => res.hi, "sig" => res.sig,
+            "ks" => res.ks, "kurtosis" => res.kurtosis,
+        ))
+    end
+    return hits
+end
+
+"""
+    same_ratio(r1, r2, rtol) -> Bool
+
+Whether two ratio vectors are defined on the same rows and agree there
+within relative tolerance `rtol`.
+"""
+function same_ratio(r1::Vector{Float64}, r2::Vector{Float64}, rtol::Real)
+    for (x, y) in zip(r1, r2)
+        isfinite(x) == isfinite(y) || return false
+        isfinite(x) && !isapprox(x, y; rtol = rtol) && return false
+    end
+    return true
+end
+
 """
     reconcile_table_ns(tables::Vector, file_row_counts::Dict{String,Int}; tol_frac = 0.02)
 
@@ -540,6 +766,10 @@ function data_plausibility_audit(
             end
             result["heaping"] = heaping
             result["gof"] = gof
+
+            ucols = uniform_columns(data)
+            result["uniform_columns"] = ucols
+            result["uniform_ratios"] = uniform_ratios(data; skip = collect(keys(ucols)))
         end
 
         for (col, stats) in cs
@@ -668,6 +898,50 @@ function render_data_plausibility_report(
         end
     end
     any_flags || println(io, "None found.")
+    println(io)
+
+    render_uniform_section(io, file_results)
 
     return String(take!(io))
+end
+
+"""
+    render_uniform_section(io, file_results)
+
+The synthetic-draw part of `report-data-plausibility.md`: columns and
+column ratios uniform between round bounds (`uniform_columns`,
+`uniform_ratios`), with the screen's blind spots stated so that "none
+found" is not read as "no random draws".
+"""
+function render_uniform_section(io::IO, file_results::Dict)
+    println(io, "#### Synthetic-Draw Signatures (uniform between round bounds)\n")
+    println(io, """
+    A real variable is rarely flat between two bounds typed with one or two
+    significant digits; `runiform(.03, .085)` or `capital * runiform(.1, .2)`
+    is. Each hit below is consistent with such a draw. It is not proof: ask
+    the authors how the variable was built. Declared, legitimate draws stored
+    in the data (treatment assignment, tie-breaks, simulation inputs) flag
+    too: check the README before raising it. This screen does **not** catch
+    draws applied to a subset of rows, normal or other non-uniform draws,
+    sums of draws, additive noise, or per-unit values repeated across panel
+    years.
+    """)
+    fmt(x) = string(round(x; sigdigits = 4))
+    any_hit = false
+    for (f, r) in sort(collect(file_results); by = first)
+        get(r, "status", "") == "ok" || continue
+        for (col, u) in sort(collect(get(r, "uniform_columns", Dict())); by = first)
+            any_hit = true
+            println(io, "- `$f` column `$col` ~ U($(fmt(u.lo)), $(fmt(u.hi))) " *
+                        "(n = $(u.n), √n·KS = $(round(u.ks, digits = 2)), excess kurtosis = $(round(u.kurtosis, digits = 3)))")
+        end
+        for h in get(r, "uniform_ratios", [])
+            any_hit = true
+            alias = isempty(h["aliases"]) ? "" : "; same ratio as " * join(("`$a`" for a in h["aliases"]), ", ")
+            println(io, "- `$f` ratio `$(h["numerator"]) / $(h["denominator"])` ~ U($(fmt(h["lo"])), $(fmt(h["hi"]))) " *
+                        "(n = $(h["n"]), √n·KS = $(round(h["ks"], digits = 2))$alias)")
+        end
+    end
+    any_hit || println(io, "None found.")
+    return nothing
 end
