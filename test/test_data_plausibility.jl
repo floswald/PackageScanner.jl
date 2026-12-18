@@ -487,3 +487,12 @@ end
         end
     end
 end
+
+@testitem "heaping_index / chi_square_gof_normal - NaN, Inf and huge values are skipped" begin
+    using Random
+    x = vcat([10.0, 15.0, 20.0, 23.0], [NaN, Inf, -Inf, 1e30])
+    @test PackageScanner.terminal_digit_frequencies(x) == PackageScanner.terminal_digit_frequencies(x[1:4])
+    @test !ismissing(PackageScanner.heaping_index(x))
+    y = vcat(randn(Xoshiro(11), 500), [NaN, Inf])
+    @test isequal(PackageScanner.chi_square_gof_normal(y), PackageScanner.chi_square_gof_normal(y[1:500]))
+end

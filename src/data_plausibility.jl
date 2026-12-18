@@ -313,7 +313,8 @@ Basis for `heaping_index`.
 function terminal_digit_frequencies(values)
     counts = zeros(Int, 10)
     for v in values
-        ismissing(v) && continue
+        # NaN, Inf and magnitudes beyond Int64 have no last digit to count
+        (ismissing(v) || !(v isa Real) || !isfinite(v) || abs(v) >= 2.0^62) && continue
         d = abs(round(Int, v)) % 10
         counts[d + 1] += 1
     end
@@ -406,7 +407,7 @@ calibrating this specific check against already-cleared packages before
 relying on `flag` for anything beyond a human pointer.
 """
 function chi_square_gof_normal(values; nbins::Int = 10, p_threshold::Real = 0.01)
-    vals = collect(skipmissing(values))
+    vals = Float64[v for v in skipmissing(values) if v isa Real && isfinite(v)]
     n = length(vals)
     n < 30 && return missing
 
