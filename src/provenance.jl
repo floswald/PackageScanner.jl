@@ -58,14 +58,26 @@ const PROVENANCE_JSON_SCHEMA = """
   "citation":{"type":["string","null"]},
   "access_detail":{"type":["string","null"],"enum":["full","partial","none",null]},
   "access_gaps":{"type":["string","null"]},
-  "evidence":{"type":"string"}
-},"required":["file","in_package","classification","source","citation","access_detail","access_gaps","evidence"]}},
+  "evidence":{"type":"string"},
+  "transcription":{"type":["object","null"],"properties":{
+    "archival_detail":{"type":"string","enum":["full","partial","none"]},
+    "redistribution":{"type":"string","enum":["allowed","forbidden","unstated"]},
+    "source_images":{"type":"string","enum":["in_package","external_deposit","to_editor","none"]},
+    "image_map":{"type":"string","enum":["present","absent"]},
+    "gaps":{"type":["string","null"]}
+  },"required":["archival_detail","redistribution","source_images","image_map","gaps"]}
+},"required":["file","in_package","classification","source","citation","access_detail","access_gaps","evidence","transcription"]}},
 "sources_without_raw_input":{"type":"array","items":{"type":"object","properties":{
   "source":{"type":"string"},
   "issue":{"type":"string"}
 },"required":["source","issue"]}},
+"imputation_statement":{"type":"object","properties":{
+  "status":{"type":"string","enum":["present_none","present_some","absent"]},
+  "variables":{"type":["string","null"]},
+  "evidence":{"type":"string"}
+},"required":["status","variables","evidence"]},
 "summary":{"type":"string"}
-},"required":["inputs","sources_without_raw_input","summary"]}
+},"required":["inputs","sources_without_raw_input","imputation_statement","summary"]}
 """
 
 """
@@ -102,9 +114,64 @@ const RESTRICTED_SEVERITY = Dict("full" => "OK", "partial" => "Medium", "none" =
 """
 function provenance_severity(i::AbstractDict)
     c = i["classification"]
-    c in RESTRICTED_CLASSES || return PROVENANCE_SEVERITY[c]
-    d = get(i, "access_detail", nothing)
-    return RESTRICTED_SEVERITY[isnothing(d) ? "none" : d]
+    class_sev = if c in RESTRICTED_CLASSES
+        d = get(i, "access_detail", nothing)
+        RESTRICTED_SEVERITY[isnothing(d) ? "none" : d]
+    else
+        PROVENANCE_SEVERITY[c]
+    end
+    return worst_severity(class_sev, transcription_severity(get(i, "transcription", nothing)))
+end
+
+const SEVERITY_RANK = Dict("OK" => 0, "Medium" => 1, "High" => 2)
+
+"""
+    worst_severity(a, b) -> String
+
+The more severe of two severities ("OK" < "Medium" < "High").
+"""
+worst_severity(a::AbstractString, b::AbstractString) = SEVERITY_RANK[a] >= SEVERITY_RANK[b] ? a : b
+
+"""
+    transcription_severity(t) -> String
+
+Severity of the archival-provenance block of an input the authors transcribed
+from documents (archives, court records, newspapers, firm reports,
+administrative forms); `nothing` (not transcribed, or a `provenance.json`
+written before this field existed) is "OK". JPE policy: if the archive allows
+sharing its content, images of ALL source documents must be provided (in the
+package or a cited external deposit); if it forbids sharing, all images go to
+the editor. An unstated redistribution status counts as allowed: the authors
+must find out.
+
+- High: archive cannot be identified (`archival_detail = none`); no images at
+  all; sharing allowed or unstated but images are not public.
+- Medium: archive only partly identified; images without an image-to-record map.
+"""
+function transcription_severity(t)
+    t isa AbstractDict || return "OK"
+    imgs = t["source_images"]
+    public = imgs in ("in_package", "external_deposit")
+    high = t["archival_detail"] == "none" || imgs == "none" ||
+           (t["redistribution"] in ("allowed", "unstated") && !public)
+    high && return "High"
+    (t["archival_detail"] == "partial" || t["image_map"] == "absent") && return "Medium"
+    return "OK"
+end
+
+"""
+    imputation_severity(result) -> String
+
+Severity of the package-level imputation/simulation statement. JPE requires an
+explicit statement (even "no values were imputed or simulated") whenever the
+package has inputs the authors transcribed from documents; silence there is
+"Medium". Otherwise, or for a `provenance.json` without the field, "OK".
+"""
+function imputation_severity(result::AbstractDict)
+    s = get(result, "imputation_statement", nothing)
+    s isa AbstractDict || return "OK"
+    transcribed = any(i -> get(i, "transcription", nothing) isa AbstractDict, result["inputs"])
+    return transcribed && s["status"] == "absent" ? "Medium" : "OK"
 end
 
 """
@@ -138,7 +205,10 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
       instruments or collection code.
 
     Steps:
-    1. Find and read the README (any format) in the package.
+    1. Find and read the README (any format) in the package. It may be a PDF or Word
+       file with another name (e.g. *descriptions*, *data_availability*, *read_me*),
+       and there may be several: read every documentation file before concluding
+       that the package has no README.
     2. Determine the pipeline inputs: every ROOT in data-lineage.md, plus data files
        the code loads that are NOT in the package (restricted or to-be-downloaded
        data; grep the main/master script and the scripts that read ROOTs). Correct
@@ -198,6 +268,34 @@ function provenance_prompt(bundle_dir::String, pkg_dir::String)
        that is already covered by an entry in `inputs` (including restricted and
        simulated ones): its documentation is judged there, not here. Grep the code
        for the source before listing it.
+
+    6. Transcribed data. For each input whose underlying source the AUTHORS transcribed,
+       digitized or hand-collected from documents (archives, court records, newspapers,
+       firm reports, balance sheets, administrative forms, historical publications),
+       fill `transcription`, WHATEVER its classification: a derived file built from
+       author-digitized records (e.g. `derived_no_upstream`) gets it too. For every
+       other input set it to null (including a dataset someone else transcribed that
+       the authors cite).
+       - `archival_detail`: "full" = the README names the archive or institution and
+         the collection, with box/folder/file (or equivalent) identifiers, so a
+         researcher could find the documents; "partial" = archive or collection named
+         but documents not locatable; "none" = the documents' location is not given.
+       - `redistribution`: does the README state whether the archive's terms allow
+         sharing copies of the documents? "allowed", "forbidden", or "unstated".
+       - `source_images`: images (scans, photos, PDFs) of the source documents:
+         "in_package" (check the file system), "external_deposit" (README cites a
+         deposit, e.g. a DOI, holding them), "to_editor" (README says they were given
+         to the editor confidentially), "none".
+       - `image_map`: "present" if a table maps image files to the records they back
+         (unit, year, document, archive reference), else "absent".
+       - `gaps`: concretely what is missing, or null.
+    7. Imputation statement (package level, `imputation_statement`). Read the README
+       for an explicit statement on imputed, simulated, interpolated or placeholder
+       values. "present_none": the README explicitly says no values are imputed or
+       simulated. "present_some": it names variables with such values (list them in
+       `variables`, with the method if given). "absent": the README says nothing
+       about it; silence is "absent", never "present_none". Quote the passage or
+       name the section in `evidence`.
 
     One entry per dataset, not per file: files of the same series (yearly or monthly
     files, format copies such as .dta/.csv/.xlsx of one table, per-institution
@@ -282,7 +380,10 @@ end
 Run the provenance stage on the package at `pkg_dir` (must be the COMPLETE
 package with data files, not a .gitignore-filtered checkout) using the
 precheck outputs in `gen_dir`. Returns
-`(result = <structured_output>, cost_usd = <reported cost>)`.
+`(result = <structured_output>, cost_usd = <reported cost>)`, with the
+deterministic `scan_rng_construction(pkg_dir)` added to `result` as
+`rng_in_construction` (`nothing` if that scan fails; the paid call's result
+is kept).
 """
 function run_claude_provenance(pkg_dir::String, gen_dir::String; effort::String = "medium")
     bundle_dir = mktempdir()
@@ -290,7 +391,14 @@ function run_claude_provenance(pkg_dir::String, gen_dir::String; effort::String 
         write_provenance_bundle(bundle_dir, gen_dir)
         parsed = run_claude_json(build_provenance_cmd(bundle_dir, abspath(pkg_dir); effort = effort))
         check_inputs(parsed, count_roots(read(joinpath(bundle_dir, "data-lineage.md"), String)))
-        return (result = parsed["structured_output"], cost_usd = get(parsed, "total_cost_usd", missing))
+        result = parsed["structured_output"]
+        result["rng_in_construction"] = try
+            scan_rng_construction(pkg_dir)
+        catch e
+            @warn "random-number scan of construction code failed: $e"
+            nothing
+        end
+        return (result = result, cost_usd = get(parsed, "total_cost_usd", missing))
     finally
         rm(bundle_dir; recursive = true, force = true)
     end
@@ -305,6 +413,28 @@ function provenance_counts(inputs::AbstractVector)
     by_class = Dict(c => count(i -> i["classification"] == c, inputs) for c in PROVENANCE_CLASSES)
     by_sev = Dict(s => count(i -> provenance_severity(i) == s, inputs) for s in ("OK", "Medium", "High"))
     return Dict("by_classification" => by_class, "by_severity" => by_sev, "n_inputs" => length(inputs))
+end
+
+"""
+    provenance_totals(result) -> Dict
+
+Issue counts for the whole stage, as the report's verdict uses them: per-input
+severities (`provenance_counts`) plus the package-level findings, each counted
+once: cited sources with no raw input (High), the imputation statement
+(`imputation_severity`) and random draws in construction code
+(`rng_construction_severity`). Keys `"High"`, `"Medium"`, plus the parts
+(`"inputs"`, `"unbacked_sources"`, `"imputation"`, `"rng"`).
+"""
+function provenance_totals(result::AbstractDict)
+    c = provenance_counts(result["inputs"])["by_severity"]
+    n_unbacked = length(result["sources_without_raw_input"])
+    imp, rng = imputation_severity(result), rng_construction_severity(result)
+    pkg = (imp, rng)
+    return Dict(
+        "High" => c["High"] + n_unbacked + count(==("High"), pkg),
+        "Medium" => c["Medium"] + count(==("Medium"), pkg),
+        "inputs" => c, "unbacked_sources" => n_unbacked, "imputation" => imp, "rng" => rng,
+    )
 end
 
 """
@@ -327,11 +457,12 @@ function render_provenance_report(result::AbstractDict)
     from a string-matching map of which code reads/writes each file, corrected by the
     model where it read the code. Treat findings as leads for the replicator.
     """)
-    n_high = counts["by_severity"]["High"] + length(unbacked)
-    n_med = counts["by_severity"]["Medium"]
-    verdict = n_high > 0 ? "❌ $n_high high-severity issue(s): pipeline may start from derived or undocumented data." :
+    totals = provenance_totals(result)
+    imp_sev, rng_sev = totals["imputation"], totals["rng"]
+    n_high, n_med = totals["High"], totals["Medium"]
+    verdict = n_high > 0 ? "❌ $n_high high-severity issue(s): see the sections below." :
               isempty(inputs) ? "⚠️ No pipeline inputs identified: nothing was checked, review by hand." :
-              n_med > 0 ? "🟡 Starts from raw data, but $n_med input(s) have incomplete access documentation." :
+              n_med > 0 ? "🟡 No high-severity issue, but $n_med item(s) need review." :
               "✅ Pipeline appears to start from documented raw data."
     println(io, "**Verdict:** $verdict\n")
     println(io, result["summary"], "\n")
@@ -353,6 +484,13 @@ function render_provenance_report(result::AbstractDict)
         isnothing(d) || println(io, "- access detail: $d")
         g = get(i, "access_gaps", nothing)
         isnothing(g) || println(io, "- missing: $g")
+        t = get(i, "transcription", nothing)
+        if t isa AbstractDict
+            println(io, "- transcribed from documents: archive detail $(t["archival_detail"]), " *
+                        "redistribution $(t["redistribution"]), source images $(t["source_images"]), " *
+                        "image map $(t["image_map"])")
+            isnothing(t["gaps"]) || println(io, "- archival gaps: $(t["gaps"])")
+        end
         println(io, "- $(i["evidence"])\n")
     end
 
@@ -371,6 +509,30 @@ function render_provenance_report(result::AbstractDict)
         for u in unbacked
             println(io, "❌ **$(u["source"])** — $(u["issue"])\n")
         end
+    end
+    if rng_sev != "OK"
+        println(io, "#### Random-number calls in code that writes data\n")
+        imp = get(result, "imputation_statement", nothing)
+        disclosed = imp isa AbstractDict && imp["status"] == "present_some"
+        println(io, rng_sev == "High" ?
+            "❌ Scripts that build intermediate data files draw random numbers, but the README states that no values are imputed or simulated. Check whether these draws end up in data presented as measured.\n" :
+            disclosed ?
+            "🟡 Scripts that build intermediate data files draw random numbers; the README discloses some imputed or simulated values. Check that the disclosure covers these draws.\n" :
+            "🟡 Scripts that build intermediate data files draw random numbers, and the README says nothing about imputed or simulated values. Check whether the draws are estimation (e.g. simulated moments) or end up in data presented as measured.\n")
+        for f in result["rng_in_construction"]
+            println(io, "- **`$(f["script"])`** writes $(join(("`$w`" for w in f["writes"]), ", "))")
+            for c in f["calls"]
+                println(io, "  - line $(c["line"]): `$(c["code"])`")
+            end
+        end
+        println(io)
+    end
+    imp = get(result, "imputation_statement", nothing)
+    if imp isa AbstractDict
+        println(io, "#### Imputation / simulation statement\n")
+        icon = imp_sev == "Medium" ? "🟡" : (imp["status"] == "absent" ? "ℹ️" : "✅")
+        vars = isnothing(imp["variables"]) ? "" : " ($(imp["variables"]))"
+        println(io, "$icon **$(imp["status"])**$vars — $(imp["evidence"])\n")
     end
     rest = filter(i -> sev(i) == "OK", inputs)
     if !isempty(rest)
