@@ -765,7 +765,8 @@ function reconcile_table_ns(tables::Vector, file_row_counts::Dict{String,Int}; t
 end
 
 """
-    data_plausibility_audit(datafiles::Vector{String}, fp::String; claims = nothing, ignore_cols = String[])
+    data_plausibility_audit(datafiles::Vector{String}, fp::String; claims = nothing, ignore_cols = String[],
+                            relative_to = nothing, skipped = Dict{String,String}())
 
 Stage E entry point. For each file in `datafiles`: load in full
 (`load_full_data`), compute ground-truth `column_summary_stats`, exact and
@@ -782,12 +783,19 @@ Files that fail to load (see `load_full_data`) are recorded with
 `ignore_cols` is forwarded to `n_near_duplicate_rows` for every file alike
 (e.g. a common id-column name) -- per-file column selection is not
 supported here.
+
+`relative_to`: when given, results (and the report) are keyed by each
+file's path relative to it, not by the absolute path. `skipped`: files the
+caller chose not to load, mapped to the reason; each is listed in the
+report with that reason as its status.
 """
 function data_plausibility_audit(
     datafiles::Vector{String},
     fp::String;
     claims = nothing,
     ignore_cols::Vector{String} = String[],
+    relative_to::Union{Nothing,String} = nothing,
+    skipped::AbstractDict{String,String} = Dict{String,String}(),
 )
     isdir(fp) || error("execute `classify_files()` first")
 
@@ -795,16 +803,23 @@ function data_plausibility_audit(
     file_row_counts = Dict{String,Int}()
     all_column_stats = Dict{String,Dict{String,Any}}()
 
-    for df in datafiles
+    for (f, reason) in skipped
+        file_results[isnothing(relative_to) ? f : relpath(f, relative_to)] = Dict("status" => reason)
+    end
+
+    for (i, df) in enumerate(datafiles)
+        key = isnothing(relative_to) ? df : relpath(df, relative_to)
+        # One line per file before loading: a file that hangs is named in the log.
+        @info "Stage E: file $i/$(length(datafiles)), $(round(filesize(df) / 1e6, digits = 1)) MB: $key"
         data = load_full_data(df)
         if isnothing(data)
-            file_results[df] = Dict("status" => "load_failed")
+            file_results[key] = Dict("status" => "load_failed")
             continue
         end
 
         cs = column_summary_stats(data)
         if isnothing(cs)
-            file_results[df] = Dict("status" => "no_summarizable_columns")
+            file_results[key] = Dict("status" => "no_summarizable_columns")
             continue
         end
 
@@ -814,7 +829,7 @@ function data_plausibility_audit(
             result["n_rows"] = nrow(data)
             result["n_duplicate_rows"] = n_duplicate_rows(data)
             result["n_near_duplicate_rows"] = n_near_duplicate_rows(data; ignore_cols = ignore_cols)
-            file_row_counts[df] = nrow(data)
+            file_row_counts[key] = nrow(data)
 
             heaping = Dict{String,Any}()
             gof = Dict{String,Any}()
@@ -835,7 +850,7 @@ function data_plausibility_audit(
             all_column_stats[col] = stats
         end
 
-        file_results[df] = result
+        file_results[key] = result
     end
 
     descriptive_reconciliation = Vector{Dict{String,Any}}()
@@ -1008,4 +1023,72 @@ function render_uniform_section(io::IO, file_results::Dict)
     end
     any_hit || println(io, "None found.")
     return nothing
+end
+
+"""
+Extensions `run_data_plausibility` loads: the tabular formats among
+`classify_files`' data extensions. Archives, spatial files, JSON and
+binary Julia formats are left out.
+"""
+const STAGE_E_EXTENSIONS = (".dta", ".csv", ".xlsx", ".xls", ".ods", ".rds", ".rda", ".rdata",
+                            ".sav", ".sas7bdat", ".mat", ".parquet", ".pkl", ".pickle")
+
+"""
+    stage_e_datafiles(pkg_loc; no_data_scan = ["__MACOSX", "renv"], max_file_gb = Inf)
+        -> (files::Vector{String}, skipped::Dict{String,String})
+
+The tabular data files under `pkg_loc` (see `STAGE_E_EXTENSIONS`), sorted.
+Paths containing any `no_data_scan` entry are dropped, as in
+`precheck_package`, and so are macOS `._` resource forks. Files larger than
+`max_file_gb` are not returned but listed in `skipped` with the reason, so
+the report can say they were not checked.
+"""
+function stage_e_datafiles(pkg_loc::String; no_data_scan = ["__MACOSX", "renv"], max_file_gb::Real = Inf)
+    files = String[]
+    skipped = Dict{String,String}()
+    for (root, _, fs) in walkdir(pkg_loc), f in fs
+        startswith(f, "._") && continue
+        any(e -> endswith(lowercase(f), e), STAGE_E_EXTENSIONS) || continue
+        path = joinpath(root, f)
+        any(pat -> occursin(pat, path), no_data_scan) && continue
+        gb = filesize(path) / 1e9
+        if gb > max_file_gb
+            skipped[path] = "skipped: $(round(gb, digits = 2)) GB, above the $(max_file_gb) GB limit"
+        else
+            push!(files, path)
+        end
+    end
+    return sort(files), skipped
+end
+
+"""
+    run_data_plausibility(pkg_loc, out; claims_path = nothing, no_data_scan = ["__MACOSX", "renv"],
+                          max_file_gb = Inf) -> Dict
+
+Run Stage E on a whole unpacked package: pick its tabular data files
+(`stage_e_datafiles`), read Stage C's `claims.json` at `claims_path` if it
+exists, and call `data_plausibility_audit` with paths relative to
+`pkg_loc`. Writes `report-data-plausibility.md` into `out` (created if
+missing) and returns the per-file results.
+
+The report holds screening flags for the data editor. It is not meant for
+authors: the caller must keep it out of anything sent to them.
+"""
+function run_data_plausibility(pkg_loc::String, out::String;
+                               claims_path::Union{Nothing,String} = nothing,
+                               no_data_scan = ["__MACOSX", "renv"],
+                               max_file_gb::Real = Inf)
+    mkpath(out)
+    files, skipped = stage_e_datafiles(pkg_loc; no_data_scan = no_data_scan, max_file_gb = max_file_gb)
+    claims = nothing
+    if !isnothing(claims_path) && isfile(claims_path)
+        claims = try
+            JSON.parsefile(claims_path)
+        catch e
+            @warn "Stage E: could not parse $claims_path, reported-vs-computed checks skipped: $e"
+            nothing
+        end
+    end
+    @info "Stage E: $(length(files)) tabular data file(s), $(length(skipped)) skipped by size"
+    return data_plausibility_audit(files, out; claims = claims, relative_to = pkg_loc, skipped = skipped)
 end
