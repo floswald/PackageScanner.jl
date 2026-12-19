@@ -9,6 +9,7 @@ using DataFrames
 using JSON
 using MAT
 using Pickle
+import Parquet2
 using PyCall
 using Statistics
 using ZipFile
