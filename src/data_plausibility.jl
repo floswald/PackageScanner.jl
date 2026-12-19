@@ -496,6 +496,8 @@ const UNIFORM_MIN_N = 500           # fewer values: too little power, skip
 const RATIO_MAX_COLUMNS = 300       # ratio screen is quadratic in columns: 300 -> ~90k pairs
 const UNIFORM_MIN_UNIQUE_SHARE = 0.5  # drops ids, years, codes, panel-repeated values
 const UNIFORM_MAX_KS = 2.0          # sqrt(n) * KS distance; null 1% point is ~1.63
+const UNIFORM_MIN_KS = 0.2          # below: a deterministic grid (ranks, linspace), not draws
+const BOUND_TOUCH_GAPS = 1e-3       # extreme this close to its bound (in range/n): scaled or ranked
 const UNIFORM_KURTOSIS_WINDOW = (-1.35, -1.05)  # cheap prefilter; uniform is -1.2
 const ROUND_MAX_SIG = 2             # bounds like .03, .085, 0.45, 10, 20
 const ROUND_SLACK_GAPS = 8          # tolerance for extreme vs true bound, in range/n
@@ -560,12 +562,17 @@ integers), a constant sample, or an excess
 kurtosis outside `UNIFORM_KURTOSIS_WINDOW` (far from uniform -- a cheap
 prefilter so the ratio screen stays fast).
 
-Otherwise returns `(n, lo, hi, sig, ks, kurtosis, flag)`: `lo`/`hi` are
+Otherwise returns `(n, lo, hi, sig, ks, kurtosis, touches_bound, flag)`: `lo`/`hi` are
 the roundest bounds within `ROUND_SLACK_GAPS * range / n` of the sample's
 min/max (or the raw min/max if none is found), `sig` the larger of their
 significant-digit counts, `ks` the `sqrt(n)`-scaled KS distance from
-`U(lo, hi)`. `flag` requires BOTH `sig <= max_sig` and `ks < max_ks`:
+`U(lo, hi)`. `flag` requires `sig <= max_sig` and `ks < max_ks`:
 flatness alone is not the signal, flatness between typed-in bounds is.
+Two innocent look-alikes are excluded: values whose min or max sits on a
+round bound (`touches_bound`: within `BOUND_TOUCH_GAPS * range / n`, which
+a draw almost never does) are min-max scaled or rank-transformed, and a
+fit too good for sampling (`ks <= UNIFORM_MIN_KS`) is a deterministic grid
+such as `(i - 0.5) / n` percentile ranks.
 """
 function uniform_on_round_bounds(
     values;
@@ -592,8 +599,10 @@ function uniform_on_round_bounds(
 
     sort!(x)
     ks = sqrt(n) * ks_uniform((x .- blo) ./ (bhi - blo))
-    return (n = n, lo = blo, hi = bhi, sig = sig, ks = ks, kurtosis = k,
-            flag = sig <= max_sig && ks < max_ks)
+    # draws never land on a bound; min-max scaled or rank-transformed values do
+    touches = min(lo - blo, bhi - hi) < BOUND_TOUCH_GAPS * (hi - lo) / n
+    return (n = n, lo = blo, hi = bhi, sig = sig, ks = ks, kurtosis = k, touches_bound = touches,
+            flag = sig <= max_sig && UNIFORM_MIN_KS < ks < max_ks && !touches)
 end
 
 """

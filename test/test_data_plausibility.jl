@@ -526,3 +526,18 @@ end
     @test n == 5
     @test t < 30
 end
+
+@testitem "uniform_on_round_bounds - min-max scaled and rank variables are not flagged" begin
+    using Random
+    rng = Xoshiro(14)
+    z = rand(rng, 5000)
+    scaled = (z .- minimum(z)) ./ (maximum(z) - minimum(z))      # min-max scaling: hits 0 and 1
+    r = PackageScanner.uniform_on_round_bounds(scaled)
+    @test r.touches_bound && !r.flag
+    ranks = ((1:5000) .- 0.5) ./ 5000                              # percentile ranks: a grid
+    r2 = PackageScanner.uniform_on_round_bounds(shuffle(rng, collect(ranks)))
+    @test r2.ks < 0.2 && !r2.flag
+    # a genuine draw on the same bounds still flags
+    r3 = PackageScanner.uniform_on_round_bounds(rand(rng, 5000))
+    @test !r3.touches_bound && r3.flag
+end
