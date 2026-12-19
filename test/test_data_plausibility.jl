@@ -14,6 +14,13 @@
     @test nrow(data) == 1500
 end
 
+@testitem "load_full_data - Brotli parquet reads all rows" begin
+    using DataFrames
+    data = PackageScanner.load_full_data(joinpath(@__DIR__, "data", "brotli.parquet"))
+    @test data isa DataFrame
+    @test size(data) == (50, 3)
+end
+
 @testitem "load_full_data - nonexistent CSV returns nothing" begin
     @test isnothing(PackageScanner.load_full_data("/nonexistent/file.csv"))
 end

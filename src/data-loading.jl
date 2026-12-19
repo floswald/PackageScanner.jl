@@ -1,8 +1,53 @@
 """
+    read_parquet(filepath::String; max_rows = nothing) -> Union{DataFrame,Nothing}
+
+Read a `.parquet` file into a `DataFrame`, keeping at most `max_rows` rows
+(all rows when `nothing`). Returns `nothing`, with a warning that gives the
+reason, if no reader can open the file.
+
+Tries Julia's `Parquet2` first, then R's `rio::import` (which uses
+`nanoparquet`). The order matters: Brotli-compressed parquet files, which
+some replication packages ship, cannot be read by `nanoparquet` ("Compression
+is not supported yet") nor by the macOS CRAN build of R `arrow`, but
+`Parquet2` reads them. `rio` stays as a fallback for the files `Parquet2`
+cannot parse.
+"""
+function read_parquet(filepath::String; max_rows = nothing)
+    errors = String[]
+    data = try
+        DataFrame(Parquet2.Dataset(filepath); copycols = true)
+    catch e
+        push!(errors, "Parquet2: " * first(sprint(showerror, e), 200))
+        nothing
+    end
+    if data === nothing
+        R"""
+        pq_data <- tryCatch(rio::import($filepath),
+                            error = function(e) conditionMessage(e))
+        """
+        rdata = try
+            rcopy(R"pq_data")
+        catch e
+            "conversion: " * first(sprint(showerror, e), 200)
+        end
+        if rdata isa DataFrame
+            data = rdata
+        else
+            push!(errors, "rio: " * first(string(rdata), 200))
+        end
+    end
+    if data === nothing
+        @warn "could not read parquet file $filepath: $(join(errors, "; "))"
+        return nothing
+    end
+    return max_rows === nothing ? data : first(data, max_rows)
+end
+
+"""
     load_data_metadata(filepath::String, max_rows = 1000)
 
 Load metadata from a data file.
-For CSV files, uses Julia's CSV package.
+For CSV files, uses Julia's CSV package; for `.parquet`, `read_parquet`.
 For other file types, uses R's rio package.
 Returns a dictionary with variable names, labels, and sample values,
 or `nothing` if the file cannot be loaded.
@@ -38,6 +83,9 @@ function load_data_metadata(filepath::String, max_rows = 1000)
         # Extract metadata using Julia function
         return extract_metadata(data)
 
+    elseif ext == ".parquet"
+        data = read_parquet(filepath; max_rows = max_rows)
+        return data === nothing ? nothing : extract_metadata(data)
     elseif ext == ".mat"
         data = matread(filepath)
         return extract_metadata(data)

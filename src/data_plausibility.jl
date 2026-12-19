@@ -17,7 +17,8 @@
 Load a data file in full, with no row cap, for the ground-truth numeric
 profiling that Stage E's plausibility checks need. Mirrors
 `load_data_metadata`'s per-format dispatch (CSV via Julia's `CSV` package,
-`.mat` via `MAT`, `.pkl`/`.pickle` via `Pickle`, everything else via R's
+`.parquet` via `read_parquet`, `.mat` via `MAT`, `.pkl`/`.pickle` via
+`Pickle`, everything else via R's
 `haven`/`rio`), but passes no `n_max`/`limit` anywhere -- unlike
 `load_data_metadata`, whose `.csv`/`.dta` branches cap at `max_rows` while
 its `rio::import` branch already reads other formats whole. That
@@ -39,6 +40,8 @@ function load_full_data(filepath::String)
             @warn "could not read CSV file $filepath: $e"
             nothing
         end
+    elseif ext == ".parquet"
+        return read_parquet(filepath)
     elseif ext == ".mat"
         return try
             matread(filepath)

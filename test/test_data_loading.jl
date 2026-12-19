@@ -295,3 +295,36 @@ end
     @test any(m -> m.filepath == good_file, matches)
     @test !any(m -> m.filepath == bad_file, matches)
 end
+@testitem "read_parquet - Brotli and Snappy files read the same table" begin
+    using DataFrames
+    # Brotli is what R's nanoparquet (rio) cannot decompress.
+    dir = joinpath(@__DIR__, "data")
+    b = PackageScanner.read_parquet(joinpath(dir, "brotli.parquet"))
+    s = PackageScanner.read_parquet(joinpath(dir, "snappy.parquet"))
+    @test b isa DataFrame
+    @test size(b) == (50, 3)
+    @test names(b) == ["id", "x", "name"]
+    @test b.id == collect(1:50)
+    @test b.x ≈ [i / 10 for i in 0:49]
+    @test b.name[3] == "firm_2"
+    @test isequal(b, s)
+end
+
+@testitem "read_parquet - max_rows caps the rows" begin
+    f = joinpath(@__DIR__, "data", "brotli.parquet")
+    @test size(PackageScanner.read_parquet(f; max_rows = 7), 1) == 7
+    @test size(PackageScanner.read_parquet(f; max_rows = 1000), 1) == 50
+end
+
+@testitem "read_parquet - unreadable file returns nothing with the reason" begin
+    bad = joinpath(mktempdir(), "corrupt.parquet")
+    write(bad, "not a parquet file")
+    result = @test_logs (:warn, r"could not read parquet file.*Parquet2: .*rio: ") match_mode = :any PackageScanner.read_parquet(bad)
+    @test isnothing(result)
+end
+
+@testitem "load_data_metadata - Brotli parquet" begin
+    out = PackageScanner.load_data_metadata(joinpath(@__DIR__, "data", "brotli.parquet"))
+    @test out !== nothing
+    @test Set(out["var_names"]) == Set(["id", "x", "name"])
+end
