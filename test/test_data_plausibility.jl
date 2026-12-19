@@ -512,3 +512,17 @@ end
     @test occursin("ratio screen **not run**, 12 eligible columns", s)
     @test occursin("None found.", s)   # no hit; the skip line says the ratio part did not run
 end
+
+@testitem "count_duplicate_rows - matches unique() and is fast on wide tables" begin
+    using Random, DataFrames
+    rng = Xoshiro(13)
+    df = DataFrame(a = [1, 2, 1, 1, missing, missing], b = ["x", "y", "x", "z", "w", "w"], c = [1.0, 2.0, 1.0, 1.0, NaN, NaN])
+    @test PackageScanner.count_duplicate_rows(df) == nrow(df) - nrow(unique(df)) == 2
+    @test PackageScanner.n_near_duplicate_rows(df; ignore_cols = ["b"]) == nrow(df) - nrow(unique(df[:, [:a, :c]]))
+    @test PackageScanner.count_duplicate_rows(DataFrame()) == 0
+    wide = DataFrame(rand(rng, 1000, 2000), :auto)
+    wide = vcat(wide, wide[1:5, :])
+    t = @elapsed n = PackageScanner.count_duplicate_rows(wide)
+    @test n == 5
+    @test t < 30
+end

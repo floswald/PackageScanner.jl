@@ -157,7 +157,44 @@ the cheap Stage E fabrication signals (copy-pasted rows) -- meaningful only
 on a fully loaded table (see `load_full_data`), since on a row-capped read
 it would just count accidental duplicates within the truncated sample.
 """
-n_duplicate_rows(data::AbstractDataFrame) = nrow(data) - nrow(unique(data))
+n_duplicate_rows(data::AbstractDataFrame) = count_duplicate_rows(data)
+
+"""
+    count_duplicate_rows(data::AbstractDataFrame) -> Int
+
+Number of rows that repeat an earlier row exactly (`isequal` in every
+column): `nrow(data) - nrow(unique(data))`, computed by hashing each row
+column by column and comparing only rows whose hashes collide.
+`DataFrames.unique` takes tens of minutes on wide tables (1,000 x 2,000
+ran past 15 minutes); this takes well under a second.
+"""
+function count_duplicate_rows(data::AbstractDataFrame)
+    n = nrow(data)
+    (n == 0 || ncol(data) == 0) && return 0
+    h = zeros(UInt, n)
+    for col in eachcol(data)
+        h .= hash.(col, h)
+    end
+    groups = Dict{UInt,Vector{Int}}()
+    for (i, x) in enumerate(h)
+        push!(get!(groups, x, Int[]), i)
+    end
+    cols = collect(eachcol(data))
+    same(i, j) = all(c -> isequal(c[i], c[j]), cols)
+    dup = 0
+    for idx in values(groups)
+        length(idx) == 1 && continue
+        distinct = Int[]
+        for i in idx
+            if any(j -> same(i, j), distinct)
+                dup += 1
+            else
+                push!(distinct, i)
+            end
+        end
+    end
+    return dup
+end
 
 """
     n_near_duplicate_rows(data::AbstractDataFrame; ignore_cols = String[])
@@ -170,8 +207,7 @@ or row-number column); this function does no column-role inference.
 function n_near_duplicate_rows(data::AbstractDataFrame; ignore_cols::Vector{String} = String[])
     keep = setdiff(names(data), ignore_cols)
     isempty(keep) && return 0
-    subset = data[:, keep]
-    return nrow(subset) - nrow(unique(subset))
+    return count_duplicate_rows(view(data, :, keep))
 end
 
 # --- GRIM/GRIMMER: internal consistency of reported-statistics text, no --
