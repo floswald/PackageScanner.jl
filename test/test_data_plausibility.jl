@@ -496,3 +496,19 @@ end
     y = vcat(randn(Xoshiro(11), 500), [NaN, Inf])
     @test isequal(PackageScanner.chi_square_gof_normal(y), PackageScanner.chi_square_gof_normal(y[1:500]))
 end
+
+@testitem "uniform_ratios - too many columns: skipped and reported, not 'none found'" begin
+    using Random, DataFrames
+    rng = Xoshiro(12)
+    df = DataFrame([Symbol("c$i") => exp.(randn(rng, 600)) for i in 1:12])
+    r = PackageScanner.uniform_ratios(df; max_columns = 10)
+    @test r == [Dict{String,Any}("skipped_too_wide" => 12)]
+    @test isempty(PackageScanner.uniform_ratios(df; max_columns = 20))
+
+    io = IOBuffer()
+    PackageScanner.render_uniform_section(io, Dict("wide.csv" => Dict("status" => "ok",
+        "uniform_columns" => Dict(), "uniform_ratios" => r)))
+    s = String(take!(io))
+    @test occursin("ratio screen **not run**, 12 eligible columns", s)
+    @test occursin("None found.", s)   # no hit; the skip line says the ratio part did not run
+end

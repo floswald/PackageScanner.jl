@@ -457,6 +457,7 @@ end
 # filter).
 
 const UNIFORM_MIN_N = 500           # fewer values: too little power, skip
+const RATIO_MAX_COLUMNS = 300       # ratio screen is quadratic in columns: 300 -> ~90k pairs
 const UNIFORM_MIN_UNIQUE_SHARE = 0.5  # drops ids, years, codes, panel-repeated values
 const UNIFORM_MAX_KS = 2.0          # sqrt(n) * KS distance; null 1% point is ~1.63
 const UNIFORM_KURTOSIS_WINDOW = (-1.35, -1.05)  # cheap prefilter; uniform is -1.2
@@ -592,7 +593,7 @@ function uniform_columns(data::AbstractDataFrame; kwargs...)
 end
 
 """
-    uniform_ratios(data::AbstractDataFrame; skip = String[], alias_rtol = 1e-4, kwargs...)
+    uniform_ratios(data::AbstractDataFrame; skip = String[], alias_rtol = 1e-4, max_columns = RATIO_MAX_COLUMNS, kwargs...)
 
 Test 4 of the synthetic-draw screen: for every ordered pair `(a, b)` of
 continuous numeric columns (see `uniform_on_round_bounds` for the
@@ -611,11 +612,16 @@ Two deduplication rules keep the report readable:
 
 Returns a vector of `Dict`s with `numerator`, `denominator`, `aliases`
 (vector of `"a / b"` strings) and the `uniform_on_round_bounds` fields.
+The test is quadratic in columns: when more than `max_columns` columns are
+eligible (e.g. a wide matrix of simulation draws), no pair is tested and
+the single entry `Dict("skipped_too_wide" => n_columns)` is returned, so
+the report can say the screen did not run rather than "none found".
 """
 function uniform_ratios(
     data::AbstractDataFrame;
     skip::Vector{String} = String[],
     alias_rtol::Real = 1e-4,
+    max_columns::Int = RATIO_MAX_COLUMNS,
     kwargs...,
 )
     min_n = get(kwargs, :min_n, UNIFORM_MIN_N)
@@ -628,6 +634,10 @@ function uniform_ratios(
         # stays flat when divided by a near-constant one: skip it
         k = excess_kurtosis(f)
         !(UNIFORM_KURTOSIS_WINDOW[1] <= k <= UNIFORM_KURTOSIS_WINDOW[2])
+    end
+
+    if length(cols) > max_columns
+        return Dict{String,Any}[Dict{String,Any}("skipped_too_wide" => length(cols))]
     end
 
     hits = Dict{String,Any}[]
@@ -937,6 +947,11 @@ function render_uniform_section(io::IO, file_results::Dict)
                         "(n = $(u.n), √n·KS = $(round(u.ks, digits = 2)), excess kurtosis = $(round(u.kurtosis, digits = 3)))")
         end
         for h in get(r, "uniform_ratios", [])
+            if haskey(h, "skipped_too_wide")
+                println(io, "- `$f`: ratio screen **not run**, $(h["skipped_too_wide"]) eligible columns " *
+                            "(limit $RATIO_MAX_COLUMNS); single-column screen did run")
+                continue
+            end
             any_hit = true
             alias = isempty(h["aliases"]) ? "" : "; same ratio as " * join(("`$a`" for a in h["aliases"]), ", ")
             println(io, "- `$f` ratio `$(h["numerator"]) / $(h["denominator"])` ~ U($(fmt(h["lo"])), $(fmt(h["hi"]))) " *
