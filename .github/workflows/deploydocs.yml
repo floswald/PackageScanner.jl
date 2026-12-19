@@ -59,6 +59,12 @@ jobs:
           using Pkg
           Pkg.develop(PackageSpec(path=pwd()))
           Pkg.instantiate()
+          # julia-actions/cache restores PyCall's deps.jl from an earlier run,
+          # which hard-codes that run's libpython path. setup-python's '3.x'
+          # moves with each patch release (3.15.2 -> 3.15.3 broke this job), so
+          # rebuild PyCall against $PYTHON every time. CI.yml gets this from
+          # julia-buildpkg; this workflow has no build step of its own.
+          Pkg.build("PyCall")
       - name: Build and deploy
         run: julia --color=yes --project=docs docs/make.jl
         env:
