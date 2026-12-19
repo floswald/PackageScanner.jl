@@ -44,5 +44,6 @@ include("crosscheck.jl")
 include("provenance.jl")
 include("precheck.jl")
 include("zip.jl")
+include("runner_update.jl")
 
 end # module
