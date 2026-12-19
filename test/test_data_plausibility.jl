@@ -548,3 +548,69 @@ end
     r3 = PackageScanner.uniform_on_round_bounds(rand(rng, 5000))
     @test !r3.touches_bound && r3.flag
 end
+
+@testitem "stage_e_datafiles - tabular files only, exclusions, size skip" begin
+    pkg = mktempdir()
+    mkpath(joinpath(pkg, "data", "raw")); mkpath(joinpath(pkg, "__MACOSX")); mkpath(joinpath(pkg, "renv"))
+    for f in ("data/a.csv", "data/raw/b.DTA", "data/c.parquet", "data/._a.csv", "data/d.zip",
+              "data/e.json", "__MACOSX/f.csv", "renv/g.csv", "data/h.xlsx")
+        write(joinpath(pkg, f), "x")
+    end
+    files, skipped = PackageScanner.stage_e_datafiles(pkg)
+    @test relpath.(files, pkg) == ["data/a.csv", "data/c.parquet", "data/h.xlsx", "data/raw/b.DTA"]
+    @test isempty(skipped)
+
+    files, skipped = PackageScanner.stage_e_datafiles(pkg; no_data_scan = ["__MACOSX", "renv", "raw"])
+    @test !any(occursin("raw", f) for f in files)
+
+    # every file is 1 byte: a zero limit skips them all, with the reason
+    files, skipped = PackageScanner.stage_e_datafiles(pkg; max_file_gb = 0)
+    @test isempty(files)
+    @test length(skipped) == 4
+    @test all(startswith(r, "skipped: ") for r in values(skipped))
+end
+
+@testitem "run_data_plausibility - whole package, relative paths, claims, skipped files" begin
+    using Random, CSV, DataFrames, JSON
+    pkg = mktempdir()
+    out = mktempdir()
+    mkpath(joinpath(pkg, "data"))
+    rng = Xoshiro(11)
+    n = 2000
+    CSV.write(joinpath(pkg, "data", "panel.csv"),
+              DataFrame(id = 1:n, share = 0.03 .+ 0.055 .* rand(rng, n), y = randn(rng, n)))
+    cp(joinpath(@__DIR__, "data", "brotli.parquet"), joinpath(pkg, "data", "small.parquet"))
+    claims_path = joinpath(out, "claims.json")
+    write(claims_path, JSON.json(Dict(
+        "tables" => [Dict("label" => "Table 1", "n" => 2000)],
+        "descriptive_stats" => [Dict("variable" => "y", "subgroup" => nothing, "n" => 2000,
+                                     "mean" => "0.0", "sd" => "1.0", "min" => nothing, "max" => nothing)],
+    )))
+
+    res = PackageScanner.run_data_plausibility(pkg, out; claims_path = claims_path)
+    @test Set(keys(res)) == Set(["data/panel.csv", "data/small.parquet"])
+    @test res["data/panel.csv"]["status"] == "ok"
+    @test haskey(res["data/panel.csv"]["uniform_columns"], "share")
+    @test res["data/small.parquet"]["status"] == "ok"
+
+    report = read(joinpath(out, "report-data-plausibility.md"), String)
+    @test occursin("data/panel.csv", report)
+    @test !occursin(pkg, report)          # no absolute runner paths
+    @test occursin("Table 1", report)     # claims were read
+
+    # size limit: files listed as skipped, not silently dropped
+    out2 = mktempdir()
+    res2 = PackageScanner.run_data_plausibility(pkg, out2; max_file_gb = 0)
+    @test all(startswith(r["status"], "skipped: ") for r in values(res2))
+    @test occursin("skipped: ", read(joinpath(out2, "report-data-plausibility.md"), String))
+end
+
+@testitem "run_data_plausibility - missing or broken claims.json is not fatal" begin
+    using CSV, DataFrames
+    pkg = mktempdir(); out = mktempdir()
+    CSV.write(joinpath(pkg, "a.csv"), DataFrame(x = 1:10))
+    @test haskey(PackageScanner.run_data_plausibility(pkg, out; claims_path = joinpath(out, "nope.json")), "a.csv")
+    bad = joinpath(out, "claims.json"); write(bad, "{not json")
+    res = @test_logs (:warn, r"could not parse") match_mode = :any PackageScanner.run_data_plausibility(pkg, out; claims_path = bad)
+    @test haskey(res, "a.csv")
+end
