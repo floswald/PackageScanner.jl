@@ -614,3 +614,53 @@ end
     res = @test_logs (:warn, r"could not parse") match_mode = :any PackageScanner.run_data_plausibility(pkg, out; claims_path = bad)
     @test haskey(res, "a.csv")
 end
+
+@testitem "rounded_additive_draws - published opera/song counts" begin
+    # Extract of musical_compositions_1781_1820.dta from the public replication
+    # package of doi:10.1086/710534 (also in doi:10.7910/DVN/NW08FK). Findings:
+    # https://metascienceobservatory.org/scaling-forensic-metascience/findings/papers/10.1086--710534
+    # The index columns (state1, cluster, year) are there as decoys.
+    fixture = joinpath(@__DIR__, "data", "opera_music_counts.csv")
+    pkg, out = mktempdir(), mktempdir()
+    cp(fixture, joinpath(pkg, "music.csv"))
+    res = PackageScanner.run_data_plausibility(pkg, out)["music.csv"]
+    found = Set((h["column"], h["k"], h["base"], h["lo"], h["hi"]) for h in res["additive_draws"])
+    @test found == Set([("songs", 2, "symphonies", 0, 10),
+                        ("symphonies_new_grove", 1, "symphonies", 1, 3),
+                        ("songs_new_grove", 1, "songs", 2, 4)])
+    report = read(joinpath(out, "report-data-plausibility.md"), String)
+    @test occursin("`music.csv` column `songs` = 2 × `symphonies` + round(U(0, 10)) (n = 320", report)
+    @test occursin("`music.csv` column `songs_new_grove` = `songs` + round(U(2, 4))", report)
+    @test !occursin("None found.\n", split(report, "#### Synthetic-Draw Signatures")[2])
+end
+
+@testitem "rounded_additive_draws - missing rows, look-alikes, size limits" begin
+    using Random, DataFrames
+    rng = Xoshiro(21)
+    n = 2_000
+    x = rand(rng, 0:40, n)
+    add(d) = PackageScanner.rounded_additive_draws(DataFrame(x = x, y = d))
+    hit = only(add(3 .* x .+ round.(Int, 5 .+ 15 .* rand(rng, n))))
+    @test (hit["column"], hit["k"], hit["base"], hit["lo"], hit["hi"]) == ("y", 3, "x", 5, 20)
+
+    y = Vector{Union{Missing,Int}}(x .+ round.(Int, 4 .* rand(rng, n)))
+    y[1:7:end] .= missing
+    @test only(add(y))["n"] == count(!ismissing, y)
+
+    @test isempty(add(x .+ (rand(rng, n) .< 0.5)))                      # x plus a 0/1 dummy
+    @test isempty(add(x .+ round.(Int, 3 .* randn(rng, n))))            # normal noise
+    @test isempty(add(x .+ rand(rng, 0:4, n)))                          # ends as frequent as the middle
+    @test isempty(add(x .+ round.(Int, x ./ 8)))                        # remainder depends on x
+    @test isempty(add(rand(rng, 0:40, n)))                              # unrelated columns
+    @test isempty(PackageScanner.rounded_additive_draws(
+        DataFrame(year = repeat(1781:1820, 50), few = rand(rng, 0:2, n))))   # index minus a small count
+
+    small = DataFrame(x = x[1:199], y = x[1:199] .+ round.(Int, 4 .* rand(rng, 199)))
+    @test isempty(PackageScanner.rounded_additive_draws(small))
+
+    wide = PackageScanner.rounded_additive_draws(DataFrame(x = x, y = x, z = x); max_columns = 2)
+    @test wide == [Dict{String,Any}("skipped_too_wide" => 3)]
+    io = IOBuffer()
+    PackageScanner.render_uniform_section(io, Dict("w.csv" => Dict("status" => "ok", "additive_draws" => wide)))
+    @test occursin("additive screen **not run**, 3 eligible columns", String(take!(io)))
+end
