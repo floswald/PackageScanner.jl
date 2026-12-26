@@ -491,9 +491,9 @@ end
 #
 # Known blind spots (also printed in the report): draws applied to only a
 # subset of rows (the column is then a mixture), normal or other non-uniform
-# draws, sums of draws (Irwin-Hall), additive `X + U` constructions, and
-# per-unit values repeated across panel years (they fail the unique-share
-# filter).
+# draws, sums of draws (Irwin-Hall), and per-unit values repeated across panel
+# years (they fail the unique-share filter). Additive `k * X + U` is covered
+# only for whole numbers (`rounded_additive_draws`).
 
 const UNIFORM_MIN_N = 500           # fewer values: too little power, skip
 const RATIO_MAX_COLUMNS = 300       # ratio screen is quadratic in columns: 300 -> ~90k pairs
@@ -504,6 +504,14 @@ const BOUND_TOUCH_GAPS = 1e-3       # extreme this close to its bound (in range/
 const UNIFORM_KURTOSIS_WINDOW = (-1.35, -1.05)  # cheap prefilter; uniform is -1.2
 const ROUND_MAX_SIG = 2             # bounds like .03, .085, 0.45, 10, 20
 const ROUND_SLACK_GAPS = 8          # tolerance for extreme vs true bound, in range/n
+
+const ADDITIVE_MIN_N = 200          # fewer rows: too little power, skip
+const ADDITIVE_MAX_K = 5            # multipliers tried in a = k * b + draw
+const ADDITIVE_MAX_WIDTH = 100      # widest draw range hi - lo considered
+const ADDITIVE_MIN_PER_VALUE = 10   # rows needed per unit of width
+const ADDITIVE_MIN_P = 0.01         # chi-square p below this: not a rounded uniform
+const ADDITIVE_MIN_COR = 0.5        # a must follow b; else a is an index and b is noise
+const ADDITIVE_MAX_Z = 3.3          # sqrt(n) * |cor(remainder, b)|: must look independent
 
 """
     excess_kurtosis(x::AbstractVector{<:Real}) -> Float64
@@ -712,6 +720,148 @@ function uniform_ratios(
 end
 
 """
+    rounded_uniform_p(counts::AbstractVector{<:Integer}) -> Float64
+
+Chi-square p-value of `counts` (one entry per integer from `lo` to `hi`)
+against `round(U(lo, hi))`: every interior integer equally likely, the two
+end values half as likely, because only half an interval rounds to them.
+"""
+function rounded_uniform_p(counts::AbstractVector{<:Integer})
+    width = length(counts) - 1
+    e = sum(counts) / width
+    stat = sum(enumerate(counts)) do (i, o)
+        ei = (i == 1 || i == width + 1) ? e / 2 : e
+        (o - ei)^2 / ei
+    end
+    return 1 - chi_square_cdf_approx(Float64(stat), width)
+end
+
+"""
+    rounded_additive_draws(data::AbstractDataFrame; max_columns = RATIO_MAX_COLUMNS)
+
+Additive part of the synthetic-draw screen: whole-number columns `a`, `b`
+with `a = k * b + round(U(lo, hi))`, the signature of
+`gen a = k * b + round(runiform(lo, hi))`, for `k` in `1:ADDITIVE_MAX_K`.
+
+The remainder `a - k * b` must
+- take few values (`hi - lo` between 2 and `ADDITIVE_MAX_WIDTH`, with at least
+  `ADDITIVE_MIN_PER_VALUE` rows per unit of width),
+- fit `round(U(lo, hi))` (`rounded_uniform_p`), and
+- be uncorrelated with `b`, while `a` itself follows `b`
+  (`ADDITIVE_MIN_COR`). Without this, a year or group index minus any small
+  count would flag, as an index is itself evenly spread.
+
+Rows where either value is missing are dropped; `ADDITIVE_MIN_N` must remain.
+For `k = 1` only the ordering with the mostly positive remainder is
+considered (`a = b + U` and `b = a - U` are the same finding). If several
+`k` qualify, the one whose remainder is least correlated with `b` is kept.
+
+Returns a vector of `Dict`s with `column`, `base`, `k`, `lo`, `hi`, `n`, `p`,
+or, as in `uniform_ratios`, the single entry
+`Dict("skipped_too_wide" => n_columns)` above `max_columns` columns.
+"""
+function rounded_additive_draws(data::AbstractDataFrame; max_columns::Int = RATIO_MAX_COLUMNS)
+    cols = filter(numeric_columns(data)) do (_, v)
+        f = filter(isfinite, v)
+        length(f) >= ADDITIVE_MIN_N && all(isinteger, f) && !allequal(f)
+    end
+    if length(cols) > max_columns
+        return Dict{String,Any}[Dict{String,Any}("skipped_too_wide" => length(cols))]
+    end
+
+    # a sum with a draw of width >= 2 spans at least 2: a 0/1 dummy cannot be `a`
+    wide = [maximum(x -> isnan(x) ? -Inf : x, v) - minimum(x -> isnan(x) ? Inf : x, v) >= 2 for (_, v) in cols]
+
+    hits = Dict{String,Any}[]
+    for (i, (a, va)) in enumerate(cols), (b, vb) in cols
+        (a == b || !wide[i]) && continue
+        best, best_cor = nothing, Inf
+        follows = nothing   # whether a follows b: computed once, only if some k gets that far
+        for k in 1:ADDITIVE_MAX_K
+            span = remainder_range(va, vb, k)
+            isnothing(span) && continue
+            isnothing(follows) && (follows = pair_cor(va, vb) >= ADDITIVE_MIN_COR)
+            follows || break
+            res = rounded_additive_fit(va, vb, k, span...)
+            (isnothing(res) || res.cor >= best_cor) && continue
+            best, best_cor = res, res.cor
+        end
+        isnothing(best) && continue
+        push!(hits, Dict{String,Any}("column" => a, "base" => b, "k" => best.k, "lo" => best.lo,
+                                     "hi" => best.hi, "n" => best.n, "p" => best.p))
+    end
+    return hits
+end
+
+"""
+    pair_cor(va, vb; k = 0) -> Float64
+
+Correlation of `a - k * b` with `b` over the rows where both are finite,
+without allocating.
+"""
+function pair_cor(va::Vector{Float64}, vb::Vector{Float64}; k::Int = 0)
+    n, mr, mb, srr, sbb, srb = 0, 0.0, 0.0, 0.0, 0.0, 0.0
+    for (x, y) in zip(va, vb)
+        r = x - k * y
+        (isfinite(r) && isfinite(y)) || continue
+        n += 1
+        dr, db = r - mr, y - mb
+        mr += dr / n
+        mb += db / n
+        srr += dr * (r - mr)
+        sbb += db * (y - mb)
+        srb += dr * (y - mb)
+    end
+    return srb / sqrt(srr * sbb)
+end
+
+"""
+    remainder_range(va, vb, k) -> Union{Tuple{Int,Int,Int},Nothing}
+
+`(n, lo, hi)` of the remainder `a - k * b` (`NaN` marks missing), or
+`nothing` if it cannot be a draw `rounded_additive_draws` looks for: too few
+rows, or a range too narrow or too wide. Stops at the first row that makes
+the range too wide.
+"""
+function remainder_range(va::Vector{Float64}, vb::Vector{Float64}, k::Int)
+    n, lo, hi = 0, Inf, -Inf
+    for (x, y) in zip(va, vb)
+        r = x - k * y
+        isfinite(r) || continue
+        n += 1
+        lo, hi = min(lo, r), max(hi, r)
+        hi - lo > ADDITIVE_MAX_WIDTH && return nothing   # almost every pair stops here
+    end
+    n >= ADDITIVE_MIN_N || return nothing
+    width = hi - lo
+    (width >= 2 && n >= ADDITIVE_MIN_PER_VALUE * width) || return nothing
+    k == 1 && lo + hi < 0 && return nothing
+    return (n, Int(lo), Int(hi))
+end
+
+"""
+    rounded_additive_fit(va, vb, k, n, lo, hi) -> Union{NamedTuple,Nothing}
+
+Whether the remainder `a - k * b`, with `(n, lo, hi)` from
+`remainder_range`, fits `round(U(lo, hi))` and is uncorrelated with `b`.
+Returns `(k, lo, hi, n, p, cor)`, `cor` being `|cor(a - k * b, b)|`, or
+`nothing`.
+"""
+function rounded_additive_fit(va::Vector{Float64}, vb::Vector{Float64}, k::Int, n::Int, lo::Int, hi::Int)
+    counts = zeros(Int, hi - lo + 1)
+    for (x, y) in zip(va, vb)
+        r = x - k * y
+        isfinite(r) && (counts[Int(r - lo) + 1] += 1)
+    end
+    p = rounded_uniform_p(counts)
+    p >= ADDITIVE_MIN_P || return nothing
+
+    c = abs(pair_cor(va, vb; k = k))
+    c * sqrt(n) < ADDITIVE_MAX_Z || return nothing
+    return (k = k, lo = lo, hi = hi, n = n, p = p, cor = c)
+end
+
+"""
     same_ratio(r1, r2, rtol) -> Bool
 
 Whether two ratio vectors are defined on the same rows and agree there
@@ -844,6 +994,7 @@ function data_plausibility_audit(
             ucols = uniform_columns(data)
             result["uniform_columns"] = ucols
             result["uniform_ratios"] = uniform_ratios(data; skip = collect(keys(ucols)))
+            result["additive_draws"] = rounded_additive_draws(data)
         end
 
         for (col, stats) in cs
@@ -984,21 +1135,26 @@ end
 
 The synthetic-draw part of `report-data-plausibility.md`: columns and
 column ratios uniform between round bounds (`uniform_columns`,
-`uniform_ratios`), with the screen's blind spots stated so that "none
-found" is not read as "no random draws".
+`uniform_ratios`) and whole-number columns equal to another column plus a
+rounded uniform draw (`rounded_additive_draws`), with the screen's blind
+spots stated so that "none found" is not read as "no random draws".
 """
 function render_uniform_section(io::IO, file_results::Dict)
     println(io, "#### Synthetic-Draw Signatures (uniform between round bounds)\n")
     println(io, """
     A real variable is rarely flat between two bounds typed with one or two
     significant digits; `runiform(.03, .085)` or `capital * runiform(.1, .2)`
-    is. Each hit below is consistent with such a draw. It is not proof: ask
+    is. The same goes for a whole-number column that equals a multiple of
+    another column plus an evenly spread remainder, as
+    `2 * x + round(runiform(0, 10))` gives.
+    Each hit below is consistent with such a draw. It is not proof: ask
     the authors how the variable was built. Declared, legitimate draws stored
     in the data (treatment assignment, tie-breaks, simulation inputs) flag
     too: check the README before raising it. This screen does **not** catch
     draws applied to a subset of rows, normal or other non-uniform draws,
-    sums of draws, additive noise, or per-unit values repeated across panel
-    years.
+    sums of draws, additive noise in columns that are not whole numbers, or
+    per-unit values repeated across panel years. Columns with fewer than
+    $UNIFORM_MIN_N values ($ADDITIVE_MIN_N for the additive test) are not tested.
     """)
     fmt(x) = string(round(x; sigdigits = 4))
     any_hit = false
@@ -1019,6 +1175,17 @@ function render_uniform_section(io::IO, file_results::Dict)
             alias = isempty(h["aliases"]) ? "" : "; same ratio as " * join(("`$a`" for a in h["aliases"]), ", ")
             println(io, "- `$f` ratio `$(h["numerator"]) / $(h["denominator"])` ~ U($(fmt(h["lo"])), $(fmt(h["hi"]))) " *
                         "(n = $(h["n"]), √n·KS = $(round(h["ks"], digits = 2))$alias)")
+        end
+        for h in get(r, "additive_draws", [])
+            if haskey(h, "skipped_too_wide")
+                println(io, "- `$f`: additive screen **not run**, $(h["skipped_too_wide"]) eligible columns " *
+                            "(limit $RATIO_MAX_COLUMNS)")
+                continue
+            end
+            any_hit = true
+            mult = h["k"] == 1 ? "" : "$(h["k"]) × "
+            println(io, "- `$f` column `$(h["column"])` = $mult`$(h["base"])` + round(U($(h["lo"]), $(h["hi"]))) " *
+                        "(n = $(h["n"]), fit p = $(round(h["p"], digits = 2)))")
         end
     end
     any_hit || println(io, "None found.")
