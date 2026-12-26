@@ -9,7 +9,9 @@
 # ---------------------------------------------------------------------------
 
 [stata.seed_triggers]
-patterns = ["bootstrap", "bsample", "simulate", "drawnorm", "permute", "randorder","rwolf"]
+patterns = ["bootstrap", "bsample", "simulate", "drawnorm", "permute", "randorder","rwolf",
+    "\\buniform\\(\\s*\\)",
+    "\\br(uniform(int)?|normal|binomial|nbinomial|poisson|gamma|igaussian|beta|exponential|chi2|t|weibull(ph)?|logistic|laplace|cauchy|hypergeometric)\\s*\\("]
 
 [stata.seed_calls]
 patterns = ["set seed"]
@@ -24,7 +26,9 @@ patterns = ["set\\.seed\\("]
 patterns = ["np\\.random", "random\\.", "sklearn", "train_test_split\\(", "shuffle\\("]
 
 [python.seed_calls]
-patterns = ["random\\.seed\\(", "np\\.random\\.seed\\(", "random_state\\s*=", "torch\\.manual_seed\\(", "tf\\.random\\.set_seed\\("]
+patterns = ["random\\.seed\\(", "np\\.random\\.seed\\(", "random_state\\s*=", "torch\\.manual_seed\\(", "tf\\.random\\.set_seed\\(",
+    # a generator created with a seed: default_rng(1), not default_rng() or default_rng(None)
+    "\\b(default_rng|RandomState)\\((?!\\s*(seed\\s*=\\s*)?(None\\s*)?\\))"]
 
 [julia.seed_triggers]
 patterns = ["\\brand\\(", "\\brandn\\(", "\\bshuffle\\(", "\\bsample\\("]

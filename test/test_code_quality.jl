@@ -413,3 +413,34 @@ end
     @test isfile(appendix_path)
     @test isempty(read(appendix_path, String))
 end
+
+@testitem "Rule1 - Stata random-number functions need a seed" begin
+    using PackageScanner
+    cfg = joinpath(pkgdir(PackageScanner), "config", "code_quality_patterns.toml")
+    flagged(txt) = mktempdir() do d
+        f = joinpath(d, "build.do")
+        write(f, txt)
+        any(x -> x.rule == "missing_seed", PackageScanner.scan_code_quality([f], cfg))
+    end
+    for call in ("runiform()", "runiform(0.45, 0.60)", "runiformint(1, 6)", "rnormal()", "rt(5)", "uniform()")
+        @test flagged("gen x = $call\n")
+        @test !flagged("set seed 42\ngen x = $call\n")
+    end
+    @test !flagged("gen x = sqrt(5)\ngen y = start(3)\nlocal t = invt(5, .9)\n")
+end
+
+@testitem "Rule1 - Python generator created with a seed counts as seeded" begin
+    using PackageScanner
+    cfg = joinpath(pkgdir(PackageScanner), "config", "code_quality_patterns.toml")
+    flagged(gen) = mktempdir() do d
+        f = joinpath(d, "sim.py")
+        write(f, "import numpy as np\nrng = np.random.$gen\nx = rng.normal()\n")
+        any(x -> x.rule == "missing_seed", PackageScanner.scan_code_quality([f], cfg))
+    end
+    for seeded in ("default_rng(1)", "default_rng(seed=1)", "default_rng(SEED)", "RandomState(0)")
+        @test !flagged(seeded)
+    end
+    for unseeded in ("default_rng()", "default_rng( )", "default_rng(None)", "default_rng(seed=None)", "RandomState()")
+        @test flagged(unseeded)
+    end
+end
