@@ -382,8 +382,8 @@ package with data files, not a .gitignore-filtered checkout) using the
 precheck outputs in `gen_dir`. Returns
 `(result = <structured_output>, cost_usd = <reported cost>)`, with the
 deterministic `scan_rng_construction(pkg_dir)` added to `result` as
-`rng_in_construction` (`nothing` if that scan fails; the paid call's result
-is kept).
+`rng_in_construction` (`nothing` if that scan fails, which the report states;
+the paid call's result is kept).
 """
 function run_claude_provenance(pkg_dir::String, gen_dir::String; effort::String = "medium")
     bundle_dir = mktempdir()
@@ -510,7 +510,10 @@ function render_provenance_report(result::AbstractDict)
             println(io, "❌ **$(u["source"])** — $(u["issue"])\n")
         end
     end
-    if rng_sev != "OK"
+    if haskey(result, "rng_in_construction") && isnothing(result["rng_in_construction"])
+        println(io, "#### Random-number calls in code that writes data\n")
+        println(io, "🟡 **Not checked:** the scan of the code failed (see the run log). Check by hand whether scripts that build data files draw random numbers.\n")
+    elseif rng_sev != "OK"
         println(io, "#### Random-number calls in code that writes data\n")
         imp = get(result, "imputation_statement", nothing)
         disclosed = imp isa AbstractDict && imp["status"] == "present_some"

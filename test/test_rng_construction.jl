@@ -79,7 +79,7 @@ end
     @test sev(Dict("rng_in_construction" => f, "imputation_statement" => st("present_some"))) == "Medium"
     @test sev(Dict("rng_in_construction" => f)) == "Medium"
     @test sev(Dict("rng_in_construction" => [], "imputation_statement" => st("absent"))) == "OK"
-    @test sev(Dict("rng_in_construction" => nothing)) == "OK"
+    @test sev(Dict("rng_in_construction" => nothing)) == "Medium"  # scan failed: not the same as clean
     @test sev(Dict{String,Any}()) == "OK"
 end
 
@@ -106,7 +106,10 @@ end
     @test occursin("🟡 No high-severity issue, but 1 item(s) need review", r4)  # no transcribed input: silence alone is OK
     @test occursin("README says nothing about imputed or simulated values", r4)
     r3 = PackageScanner.render_provenance_report(merge(base, Dict("rng_in_construction" => nothing)))
-    @test !occursin("Random-number calls", r3)
+    @test occursin("**Not checked:** the scan of the code failed", r3)
+    @test occursin("🟡 No high-severity issue, but 1 item(s) need review", r3)
+    old = PackageScanner.render_provenance_report(delete!(copy(base), "rng_in_construction"))
+    @test !occursin("Random-number calls", old)   # result from before this check existed
 end
 
 @testitem "provenance_totals - per-input plus package-level, matches the verdict" begin
@@ -128,4 +131,52 @@ end
     @test occursin("❌ 2 high-severity issue(s)", PackageScanner.render_provenance_report(merge(res, Dict("summary" => "s"))))
     old = Dict("inputs" => [Dict("classification" => "raw_cited")], "sources_without_raw_input" => [])
     @test PackageScanner.provenance_totals(old)["High"] == 0 && PackageScanner.provenance_totals(old)["Medium"] == 0
+end
+
+@testitem "rng_calls - Stata comment markers inside paths, strings and comments" begin
+    using PackageScanner
+    lines(txt) = mktempdir() do d
+        p = joinpath(d, "a.do")
+        write(p, txt)
+        [x.line for x in PackageScanner.rng_calls(p)]
+    end
+    @test lines("// reads raw/*.csv\ngen x = runiform()\n") == [2]
+    @test lines("* reads raw/*.csv\ngen x = runiform()\n") == [2]
+    @test lines("local f : dir \"raw/*\" files \"*.csv\"\ngen x = runiform()\n") == [2]
+    @test lines("copy \"http://a.org/b.csv\" x.csv\ngen x = runiform() // note\n") == [2]
+    @test lines("di \"http://a.org\" runiform()\n") == [1]
+    @test lines("/* a\nruniform()\n*/ gen x = runiform()\ngen /* runiform() */ y = 1\n") == [3]
+    @test lines("gen x = 1 // runiform()\ngen y = /// runiform()\n  runiform()\n") == [3]
+    @test lines("local cmd \"gen x = runiform()\"\n") == [1]
+end
+
+@testitem "rng_calls - value draws covered, resampling and seeds are not draws" begin
+    using PackageScanner
+    draws(name, txt) = mktempdir() do d
+        p = joinpath(d, name)
+        write(p, txt)
+        [x.line for x in PackageScanner.rng_calls(p) if x.draw]
+    end
+    @test draws("a.do", "set seed 1\ngen a = rweibull(1,2)\ngen b = rlogistic()\nbsample\ngen c = rt(5)\n") == [2, 3, 5]
+    @test draws("a.R", "set.seed(1)\nMASS::mvrnorm(5, 0, 1)\nrlogis(5)\nrweibull(5, 1)\nsample(1:10)\n") == [2, 3, 4]
+    @test draws("a.m", "rng(1)\nnormrnd(0,1)\nunifrnd(0,1)\nrandperm(5)\n") == [2, 3]
+    @test draws("a.jl", "Random.seed!(1)\nr = Xoshiro(1)\nrand(r)\n") == [3]
+    @test draws("a.py", "import numpy as np\nnp.random.seed(1)\nnp.random.choice(x)\nnp.random.normal()\n") == [4]
+    @test draws("b.py", "from random import seed, uniform as u, choice\nseed(1)\nu(0, 1)\nchoice(x)\nmodel.u(3)\n") == [3]
+    @test draws("c.py", "from numpy.random import (normal, gamma)\nnormal(0, 1)\ngamma(2)\n") == [2, 3]
+    @test isempty(draws("d.py", "from scipy.stats import uniform\nuniform(0, 1)\n"))
+end
+
+@testitem "scan_rng_construction - a seed without a draw is not a finding" begin
+    using PackageScanner
+    mktempdir() do pkg
+        write(joinpath(pkg, "firms.dta"), "x")
+        write(joinpath(pkg, "analysis.do"), "use \"firms.dta\", clear\nreg y x\n")
+        build = joinpath(pkg, "build.do")
+        write(build, "set seed 1\nsort id\nsave \"firms.dta\", replace\n")
+        @test isempty(PackageScanner.scan_rng_construction(pkg))
+        write(build, "set seed 1\ngen x = runiform()\nsave \"firms.dta\", replace\n")
+        found = only(PackageScanner.scan_rng_construction(pkg))
+        @test [c["line"] for c in found["calls"]] == [1, 2]   # the seed is listed as context
+    end
 end
