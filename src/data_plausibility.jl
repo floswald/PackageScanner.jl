@@ -496,7 +496,7 @@ end
 # only for whole numbers (`rounded_additive_draws`).
 
 const UNIFORM_MIN_N = 500           # fewer values: too little power, skip
-const RATIO_MAX_COLUMNS = 300       # ratio screen is quadratic in columns: 300 -> ~90k pairs
+const RATIO_SAMPLE_KURTOSIS_WINDOW = (-1.6, -0.7)  # wider than UNIFORM_KURTOSIS_WINDOW, for sampling error
 const UNIFORM_MIN_UNIQUE_SHARE = 0.5  # drops ids, years, codes, panel-repeated values
 const UNIFORM_MAX_KS = 2.0          # sqrt(n) * KS distance; null 1% point is ~1.63
 const UNIFORM_MIN_KS = 0.2          # below: a deterministic grid (ranks, linspace), not draws
@@ -513,7 +513,7 @@ const ADDITIVE_MIN_P = 0.01         # chi-square p below this: not a rounded uni
 const ADDITIVE_MIN_COR = 0.5        # a must follow b; else a is an index and b is noise
 const ADDITIVE_MAX_Z = 3.3          # sqrt(n) * |cor(remainder, b)|: must look independent
 const ADDITIVE_MIN_HALF_P = 0.001   # same fit, separately for low and high b
-const ADDITIVE_SAMPLE = 2_000       # rows of the first pass that rules out most pairs
+const PAIR_SAMPLE = 2_000           # rows of the first pass that rules out most column pairs
 const ADDITIVE_SAMPLE_MIN_COR = 0.3 # looser than ADDITIVE_MIN_COR, for sampling error
 
 """
@@ -652,7 +652,7 @@ function uniform_columns(data::AbstractDataFrame; kwargs...)
 end
 
 """
-    uniform_ratios(data::AbstractDataFrame; skip = String[], alias_rtol = 1e-4, max_columns = RATIO_MAX_COLUMNS, kwargs...)
+    uniform_ratios(data::AbstractDataFrame; skip = String[], alias_rtol = 1e-4, kwargs...)
 
 Test 4 of the synthetic-draw screen: for every ordered pair `(a, b)` of
 continuous numeric columns (see `uniform_on_round_bounds` for the
@@ -671,16 +671,13 @@ Two deduplication rules keep the report readable:
 
 Returns a vector of `Dict`s with `numerator`, `denominator`, `aliases`
 (vector of `"a / b"` strings) and the `uniform_on_round_bounds` fields.
-The test is quadratic in columns: when more than `max_columns` columns are
-eligible (e.g. a wide matrix of simulation draws), no pair is tested and
-the single entry `Dict("skipped_too_wide" => n_columns)` is returned, so
-the report can say the screen did not run rather than "none found".
+All pairs are tested, whatever the number of columns: `ratio_plausible`
+rules out most of them on `PAIR_SAMPLE` evenly spaced rows.
 """
 function uniform_ratios(
     data::AbstractDataFrame;
     skip::Vector{String} = String[],
     alias_rtol::Real = 1e-4,
-    max_columns::Int = RATIO_MAX_COLUMNS,
     kwargs...,
 )
     min_n = get(kwargs, :min_n, UNIFORM_MIN_N)
@@ -695,14 +692,12 @@ function uniform_ratios(
         !(UNIFORM_KURTOSIS_WINDOW[1] <= k <= UNIFORM_KURTOSIS_WINDOW[2])
     end
 
-    if length(cols) > max_columns
-        return Dict{String,Any}[Dict{String,Any}("skipped_too_wide" => length(cols))]
-    end
+    samples = [pair_sample(v) for (_, v) in cols]
 
     hits = Dict{String,Any}[]
     ratio_vecs = Vector{Vector{Float64}}()
-    for (a, va) in cols, (b, vb) in cols
-        a == b && continue
+    for (i, (a, va)) in enumerate(cols), (j, (b, vb)) in enumerate(cols)
+        (i == j || !ratio_plausible(va, vb, samples[i], samples[j], min_n)) && continue
         r = [(x > 0 && y > 0) ? x / y : NaN for (x, y) in zip(va, vb)]
         res = uniform_on_round_bounds(r; kwargs...)
         (isnothing(res) || !res.flag) && continue
@@ -720,6 +715,57 @@ function uniform_ratios(
         ))
     end
     return hits
+end
+
+"""
+    pair_sample(v) -> Vector
+
+About `PAIR_SAMPLE` evenly spaced entries of `v` (all of them if it is
+shorter), for the first pass over column pairs. Row-by-row draws look the
+same on any subset of rows.
+"""
+pair_sample(v::Vector{Float64}) = v[1:max(1, length(v) ÷ PAIR_SAMPLE):end]
+
+"""
+    ratio_plausible(va, vb, sa, sb, min_n) -> Bool
+
+Cheap passes of `uniform_ratios`: `false` if `va ./ vb` cannot qualify by its
+kurtosis, first on the row samples `sa`, `sb` (only judged with at least
+`UNIFORM_MIN_N` usable rows), then on all rows.
+"""
+function ratio_plausible(va::Vector{Float64}, vb::Vector{Float64}, sa::Vector{Float64}, sb::Vector{Float64}, min_n::Int)
+    n, k = ratio_kurtosis(sa, sb)
+    if n >= UNIFORM_MIN_N
+        RATIO_SAMPLE_KURTOSIS_WINDOW[1] <= k <= RATIO_SAMPLE_KURTOSIS_WINDOW[2] || return false
+    end
+    n, k = ratio_kurtosis(va, vb)
+    return n >= min_n && UNIFORM_KURTOSIS_WINDOW[1] <= k <= UNIFORM_KURTOSIS_WINDOW[2]
+end
+
+"""
+    ratio_kurtosis(va, vb) -> Tuple{Int,Float64}
+
+Number of rows where both values are positive (and the ratio finite), and the
+excess kurtosis of `a / b` on them, without allocating.
+"""
+function ratio_kurtosis(va::Vector{Float64}, vb::Vector{Float64})
+    n, s = 0, 0.0
+    @inbounds @simd for i in eachindex(va, vb)
+        r = va[i] / vb[i]
+        ok = (va[i] > 0) & (vb[i] > 0) & isfinite(r)
+        n += ok
+        s += ifelse(ok, r, 0.0)
+    end
+    mu = s / n
+    m2, m4 = 0.0, 0.0
+    @inbounds @simd for i in eachindex(va, vb)
+        r = va[i] / vb[i]
+        ok = (va[i] > 0) & (vb[i] > 0) & isfinite(r)
+        d2 = ifelse(ok, (r - mu)^2, 0.0)
+        m2 += d2
+        m4 += d2^2
+    end
+    return n, n * m4 / m2^2 - 3
 end
 
 """
@@ -762,7 +808,7 @@ considered (`a = b + U` and `b = a - U` are the same finding). If several
 `k` qualify, the one whose remainder is least correlated with `b` is kept.
 
 All pairs of columns are tested, whatever their number: `additive_plausible`
-rules out most of them on `ADDITIVE_SAMPLE` evenly spaced rows.
+rules out most of them on `PAIR_SAMPLE` evenly spaced rows.
 
 Returns a vector of `Dict`s with `column`, `base`, `k`, `lo`, `hi`, `n`, `p`.
 """
@@ -771,7 +817,7 @@ function rounded_additive_draws(data::AbstractDataFrame)
         f = filter(isfinite, v)
         length(f) >= ADDITIVE_MIN_N && all(isinteger, f) && !allequal(f)
     end
-    samples = [v[1:max(1, length(v) ÷ ADDITIVE_SAMPLE):end] for (_, v) in cols]
+    samples = [pair_sample(v) for (_, v) in cols]
 
     # a sum with a draw of width >= 2 spans at least 2: a 0/1 dummy cannot be `a`
     wide = [maximum(x -> isnan(x) ? -Inf : x, v) - minimum(x -> isnan(x) ? Inf : x, v) >= 2 for (_, v) in cols]
@@ -1204,11 +1250,6 @@ function render_uniform_section(io::IO, file_results::Dict)
                         "(n = $(u.n), √n·KS = $(round(u.ks, digits = 2)), excess kurtosis = $(round(u.kurtosis, digits = 3)))")
         end
         for h in get(r, "uniform_ratios", [])
-            if haskey(h, "skipped_too_wide")
-                println(io, "- `$f`: ratio screen **not run**, $(h["skipped_too_wide"]) eligible columns " *
-                            "(limit $RATIO_MAX_COLUMNS); single-column screen did run")
-                continue
-            end
             any_hit = true
             alias = isempty(h["aliases"]) ? "" : "; same ratio as " * join(("`$a`" for a in h["aliases"]), ", ")
             println(io, "- `$f` ratio `$(h["numerator"]) / $(h["denominator"])` ~ U($(fmt(h["lo"])), $(fmt(h["hi"]))) " *

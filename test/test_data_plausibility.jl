@@ -504,20 +504,20 @@ end
     @test isequal(PackageScanner.chi_square_gof_normal(y), PackageScanner.chi_square_gof_normal(y[1:500]))
 end
 
-@testitem "uniform_ratios - too many columns: skipped and reported, not 'none found'" begin
+@testitem "uniform_ratios - wide files are tested, sparse pairs in full" begin
     using Random, DataFrames
     rng = Xoshiro(12)
-    df = DataFrame([Symbol("c$i") => exp.(randn(rng, 600)) for i in 1:12])
-    r = PackageScanner.uniform_ratios(df; max_columns = 10)
-    @test r == [Dict{String,Any}("skipped_too_wide" => 12)]
-    @test isempty(PackageScanner.uniform_ratios(df; max_columns = 20))
+    n = 20_000   # longer than the first-pass sample
+    df = DataFrame([Symbol("c$i") => exp.(randn(rng, n)) for i in 1:350])
+    df.built = df.c7 .* (0.1 .+ 0.1 .* rand(rng, n))
+    hit = only(PackageScanner.uniform_ratios(df))
+    @test (hit["numerator"], hit["denominator"], hit["n"]) == ("built", "c7", n)
+    @test (hit["lo"], hit["hi"]) == (0.1, 0.2)
 
-    io = IOBuffer()
-    PackageScanner.render_uniform_section(io, Dict("wide.csv" => Dict("status" => "ok",
-        "uniform_columns" => Dict(), "uniform_ratios" => r)))
-    s = String(take!(io))
-    @test occursin("ratio screen **not run**, 12 eligible columns", s)
-    @test occursin("None found.", s)   # no hit; the skip line says the ratio part did not run
+    # the sample holds no complete rows: the pair must still be tested in full
+    sparse = Vector{Union{Missing,Float64}}(missing, n)
+    sparse[2:10:end] .= df.built[2:10:end]
+    @test only(PackageScanner.uniform_ratios(DataFrame(x = df.c7, y = sparse)))["n"] == 2_000
 end
 
 @testitem "count_duplicate_rows - matches unique() and is fast on wide tables" begin
@@ -665,9 +665,9 @@ end
     @test PackageScanner.rounded_uniform_p([count(==(v), panel.y .- panel.b) for v in 0:2]) > 0.9
     @test isempty(PackageScanner.rounded_additive_draws(panel))
 
-    # above the ratio screen's column limit, longer than the first-pass sample
+    # many columns, longer than the first-pass sample
     m = 20_000
-    wide = DataFrame([Symbol("c$i") => rand(rng, 0:30, m) for i in 1:PackageScanner.RATIO_MAX_COLUMNS])
+    wide = DataFrame([Symbol("c$i") => rand(rng, 0:30, m) for i in 1:300])
     wide.built = 2 .* wide.c7 .+ round.(Int, 10 .* rand(rng, m))
     hit = only(PackageScanner.rounded_additive_draws(wide))
     @test (hit["column"], hit["k"], hit["base"], hit["n"]) == ("built", 2, "c7", m)
