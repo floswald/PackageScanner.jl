@@ -634,7 +634,7 @@ end
     @test !occursin("None found.\n", split(report, "#### Synthetic-Draw Signatures")[2])
 end
 
-@testitem "rounded_additive_draws - missing rows, look-alikes, size limits" begin
+@testitem "rounded_additive_draws - missing rows, look-alikes, wide files" begin
     using Random, DataFrames
     rng = Xoshiro(21)
     n = 2_000
@@ -658,9 +658,22 @@ end
     small = DataFrame(x = x[1:199], y = x[1:199] .+ round.(Int, 4 .* rand(rng, 199)))
     @test isempty(PackageScanner.rounded_additive_draws(small))
 
-    wide = PackageScanner.rounded_additive_draws(DataFrame(x = x, y = x, z = x); max_columns = 2)
-    @test wide == [Dict{String,Any}("skipped_too_wide" => 3)]
-    io = IOBuffer()
-    PackageScanner.render_uniform_section(io, Dict("w.csv" => Dict("status" => "ok", "additive_draws" => wide)))
-    @test occursin("additive screen **not run**, 3 eligible columns", String(take!(io)))
+    # a few survey respondents repeated over 59 days: the remainder y - b is 0, 1, 2
+    # in a 1:2:1 split and uncorrelated with b, but always 1 where b is 0
+    person = DataFrame(b = [0, 0, 1, 1], y = [1, 1, 1, 3])
+    panel = repeat(person, 59)
+    @test PackageScanner.rounded_uniform_p([count(==(v), panel.y .- panel.b) for v in 0:2]) > 0.9
+    @test isempty(PackageScanner.rounded_additive_draws(panel))
+
+    # above the ratio screen's column limit, longer than the first-pass sample
+    m = 20_000
+    wide = DataFrame([Symbol("c$i") => rand(rng, 0:30, m) for i in 1:PackageScanner.RATIO_MAX_COLUMNS])
+    wide.built = 2 .* wide.c7 .+ round.(Int, 10 .* rand(rng, m))
+    hit = only(PackageScanner.rounded_additive_draws(wide))
+    @test (hit["column"], hit["k"], hit["base"], hit["n"]) == ("built", 2, "c7", m)
+
+    # the sample holds almost no complete rows: the pair must still be tested in full
+    sparse = Vector{Union{Missing,Int}}(missing, m)
+    sparse[2:10:end] .= wide.built[2:10:end]
+    @test only(PackageScanner.rounded_additive_draws(DataFrame(x = wide.c7, y = sparse)))["n"] == 2_000
 end
