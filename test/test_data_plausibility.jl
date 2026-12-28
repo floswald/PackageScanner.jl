@@ -504,6 +504,87 @@ end
     @test isequal(PackageScanner.chi_square_gof_normal(y), PackageScanner.chi_square_gof_normal(y[1:500]))
 end
 
+@testitem "subset_draws - draw applied to some rows only" begin
+    using Random, DataFrames
+    rng = Xoshiro(31)
+    n = 12_000
+    capital = exp.(16 .+ randn(rng, n))
+    treated = rand(rng, 0:1, n)
+    year = rand(rng, 1940:1945, n)
+    draw = 0.1 .+ 0.05 .* rand(rng, n)
+    df = DataFrame(
+        capital = capital, treated = treated, arm = ifelse.(treated .== 1, "T", "C"), year = year,
+        inventory = capital .* ifelse.(treated .== 0, draw, 0.12 .* exp.(0.3 .* randn(rng, n))),
+        sales = capital .* exp.(0.3 .* randn(rng, n)),
+        share = ifelse.(year .== 1941, 0.2 .+ 0.3 .* rand(rng, n), 0.35 .+ 0.1 .* randn(rng, n)),
+    )
+    df.inventory_usd = 2 .* df.inventory
+    @test isempty(PackageScanner.uniform_columns(df))
+    @test isempty(PackageScanner.uniform_ratios(df))
+
+    res = PackageScanner.subset_draws(df)
+    @test res.n_subsets == res.n_tested == 8     # treated (arm is the same split) and 6 years
+    ratio = only(filter(h -> haskey(h, "numerator"), res.hits))
+    @test (ratio["numerator"], ratio["denominator"], ratio["subset"]) == ("inventory", "capital", "treated = 0")
+    @test (ratio["lo"], ratio["hi"], ratio["n"]) == (0.1, 0.15, count(==(0), treated))
+    @test ratio["aliases"] == ["inventory_usd / capital"]
+    col = only(filter(h -> haskey(h, "column"), res.hits))
+    @test (col["column"], col["subset"], col["lo"], col["hi"]) == ("share", "year = 1941", 0.2, 0.5)
+
+    io = IOBuffer()
+    PackageScanner.render_uniform_section(io, Dict("p.dta" => Dict("status" => "ok", "subset_draws" => res.hits,
+        "n_subsets" => 400, "n_subsets_tested" => 300)))
+    s = String(take!(io))
+    @test occursin("ratio `inventory / capital`, only where `treated = 0`, ~ U(0.1, 0.15)", s)
+    @test occursin("only the 300 largest of 400 row subsets", s)
+end
+
+@testitem "round_bounds_chance - small only for round bounds on enough rows" begin
+    chance(lo, hi, n) = PackageScanner.round_bounds_chance((lo = lo, hi = hi, n = n))
+    limit = PackageScanner.SUBSET_MAX_BOUND_CHANCE
+    @test chance(0.1, 0.15, 5_000) < limit
+    @test chance(0.45, 0.6, 5_000) < limit
+    @test chance(0.0003, 1.0, 12_000) < limit      # U(0, 1): the minimum is never exactly 0
+    @test chance(-0.5, 0.5, 5_000) < limit
+    @test chance(0.18, 0.66, 849) > limit          # any bounds match two digits this loosely
+    @test chance(2.0, 7.0, 803) > limit
+    @test chance(0.008, 1.0, 518) > limit          # one digit just below 1 means steps of 0.1, not 1
+    @test chance(0.123456789, 0.2, 5_000) > 1e-4   # not round: only the other bound counts
+end
+
+@testitem "subset_draws - bins, whole-file findings and their rescaled copies are not reported" begin
+    using Random, DataFrames
+    rng = Xoshiro(32)
+    n = 12_000
+    # a bin cut from a smooth variable is nearly flat inside the bin
+    income = 100 .* rand(rng, n) .^ 1.02
+    binned = DataFrame(income = income .+ 1e-9, bin = floor.(Int, income ./ 20))
+    @test PackageScanner.is_bin(binned.income, findall(==(2), binned.bin))
+    @test isempty(PackageScanner.subset_draws(binned; columns = String[]).hits)
+
+    # drawn for every row: reported once for the whole file, not again per year or deflated
+    capital = exp.(16 .+ randn(rng, n))
+    year = rand(rng, 1:4, n)
+    df = DataFrame(capital = capital, year = year, assets = capital .* (0.1 .+ 0.1 .* rand(rng, n)))
+    df.assets_real = df.assets ./ [1.0, 2.0, 2.5, 4.0][year]
+    whole = PackageScanner.uniform_ratios(df)
+    @test length(whole) == 1
+    @test isempty(PackageScanner.subset_draws(df; ratios = whole).hits)
+
+    # separate draws per group leave a gap between the groups: not a bin
+    g = rand(rng, 0:1, n)
+    gap = DataFrame(g = g, x = ifelse.(g .== 1, 0.5 .+ 0.1 .* rand(rng, n), 0.1 .+ 0.1 .* rand(rng, n)))
+    @test [h["subset"] for h in PackageScanner.subset_draws(gap).hits] |> length == 1
+    @test only(PackageScanner.subset_draws(gap).hits)["other_subsets"] |> length == 1
+
+    # a numeric column without a single finite value
+    gap.empty = fill(NaN, n)
+    @test length(PackageScanner.subset_draws(gap).hits) == 1
+
+    # too many levels, or groups too small: nothing to test
+    @test isempty(PackageScanner.row_subsets(DataFrame(a = rand(rng, 1:50, n), b = [1; fill(2, n - 1)])))
+end
+
 @testitem "uniform_ratios - wide files are tested, sparse pairs in full" begin
     using Random, DataFrames
     rng = Xoshiro(12)

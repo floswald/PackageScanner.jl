@@ -489,9 +489,10 @@ end
 # two significant digits. Real economic variables are almost never exactly
 # uniform, and never exactly uniform between such bounds.
 #
-# Known blind spots (also printed in the report): draws applied to only a
-# subset of rows (the column is then a mixture), normal or other non-uniform
-# draws, sums of draws (Irwin-Hall), and per-unit values repeated across panel
+# Known blind spots (also printed in the report): draws applied to a subset of
+# rows that no single column with few values identifies (`subset_draws` covers
+# the others), normal or other non-uniform draws, sums of draws (Irwin-Hall),
+# and per-unit values repeated across panel
 # years (they fail the unique-share filter). Additive `k * X + U` is covered
 # only for whole numbers (`rounded_additive_draws`).
 
@@ -515,6 +516,11 @@ const ADDITIVE_MAX_Z = 3.3          # sqrt(n) * |cor(remainder, b)|: must look i
 const ADDITIVE_MIN_HALF_P = 0.001   # same fit, separately for low and high b
 const PAIR_SAMPLE = 2_000           # rows of the first pass that rules out most column pairs
 const ADDITIVE_SAMPLE_MIN_COR = 0.3 # looser than ADDITIVE_MIN_COR, for sampling error
+
+const SUBSET_MAX_LEVELS = 12        # a column with more distinct values does not define subsets
+const SUBSET_MAX_SHARE = 0.95       # larger subsets: as good as the whole file
+const SUBSET_MAX_TESTED = 300       # largest subsets tested per file; the rest is reported
+const SUBSET_MAX_BOUND_CHANCE = 1e-3  # chance of bounds this round by luck (`round_bounds_chance`)
 
 """
     excess_kurtosis(x::AbstractVector{<:Real}) -> Float64
@@ -766,6 +772,210 @@ function ratio_kurtosis(va::Vector{Float64}, vb::Vector{Float64})
         m4 += d2^2
     end
     return n, n * m4 / m2^2 - 3
+end
+
+"""
+    row_subsets(data::AbstractDataFrame) -> Vector{NamedTuple}
+
+Row subsets `column == level` for every column with at most
+`SUBSET_MAX_LEVELS` distinct non-missing values, as `(column, level, n)`,
+largest first. Only subsets of at least `UNIFORM_MIN_N` rows and at most
+`SUBSET_MAX_SHARE` of the file; identical subsets (a dummy and the category
+it encodes) are listed once.
+"""
+function row_subsets(data::AbstractDataFrame)
+    out = NamedTuple{(:column, :level, :n),Tuple{String,Any,Int}}[]
+    seen = Set{Tuple{Int,UInt}}()
+    for c in names(data)
+        for (level, id) in level_rows(data[!, c])
+            UNIFORM_MIN_N <= id[1] <= SUBSET_MAX_SHARE * nrow(data) || continue
+            id in seen && continue
+            push!(seen, id)
+            push!(out, (column = c, level = level, n = id[1]))
+        end
+    end
+    return sort!(out; by = s -> -s.n)
+end
+
+"Rows per level of `col` as `level => (count, fingerprint of the row numbers)`; empty with too many levels."
+function level_rows(col::AbstractVector)
+    levels = Dict{nonmissingtype(eltype(col)),Tuple{Int,UInt}}()
+    for (i, v) in enumerate(col)
+        ismissing(v) && continue
+        n, h = get(levels, v, (0, UInt(0)))
+        n == 0 && length(levels) == SUBSET_MAX_LEVELS && return empty!(levels)
+        levels[v] = (n + 1, h + hash(i))
+    end
+    return levels
+end
+
+"""
+    subset_draws(data::AbstractDataFrame; columns = String[], ratios = Dict{String,Any}[]) -> NamedTuple
+
+The tests of `uniform_columns` and `uniform_ratios` on each subset of
+`row_subsets`: finds `replace a = b * runiform(lo, hi) if treated == 0`,
+which over the whole file is a mixture and not flat.
+
+`columns` and `ratios` are the findings on the whole file (names, and the
+output of `uniform_ratios`). They are not repeated, and neither is a ratio
+that on the subset is a constant multiple of one of them (a deflated copy
+within one year). Columns or ratios the subset was cut from are dropped
+(`is_bin`): any smooth variable is nearly flat within a narrow bin.
+
+Far more tests are run here than on the whole file, on fewer rows, so the
+bounds must also be too round to be luck (`round_bounds_chance` at most
+`SUBSET_MAX_BOUND_CHANCE`). Short subsets with bounds such as 0.18 and 0.66
+cannot pass.
+
+Returns `(hits, n_subsets, n_tested)`. A hit is a `Dict` with `column`, or
+`numerator` and `denominator`, the `uniform_on_round_bounds` fields, the
+largest subset it was found in (`subset`), the `other_subsets`, and
+`aliases` as in `uniform_ratios`.
+"""
+function subset_draws(data::AbstractDataFrame; columns = String[], ratios = Dict{String,Any}[])
+    subsets = row_subsets(data)
+    tested = first(subsets, SUBSET_MAX_TESTED)
+    hits = Dict{String,Any}[]
+    isempty(tested) && return (hits = hits, n_subsets = 0, n_tested = 0)
+
+    numeric = numeric_columns(data)
+    values = Dict(numeric)
+    cols = filter(((c, v),) -> !(c in columns) && count(isfinite, v) >= UNIFORM_MIN_N, numeric)
+    known = [(values[h["numerator"]], values[h["denominator"]]) for h in ratios]
+    flat(k) = UNIFORM_KURTOSIS_WINDOW[1] <= k <= UNIFORM_KURTOSIS_WINDOW[2]
+    maybe_flat(k) = RATIO_SAMPLE_KURTOSIS_WINDOW[1] <= k <= RATIO_SAMPLE_KURTOSIS_WINDOW[2]
+    is_hit(res) = !isnothing(res) && res.flag && round_bounds_chance(res) <= SUBSET_MAX_BOUND_CHANCE
+    # flat over the whole file (ids, codes): not used in ratios, as in `uniform_ratios`
+    flat_overall = Set(c for (c, v) in cols if flat(excess_kurtosis(filter(isfinite, v))))
+
+    for s in tested
+        rows = findall(isequal(s.level), data[!, s.column])
+        sampled = rows[1:max(1, length(rows) ÷ PAIR_SAMPLE):end]
+        label = "$(s.column) = $(s.level)"
+
+        eligible = Tuple{String,Vector{Float64},Vector{Float64}}[]   # name, all rows, sampled rows of the subset
+        for (c, v) in cols
+            count(i -> isfinite(v[i]), rows) >= UNIFORM_MIN_N || continue
+            sv = v[sampled]
+            f = filter(isfinite, sv)
+            length(f) < UNIFORM_MIN_N && (f = filter(isfinite, v[rows]))
+            length(unique(f)) >= UNIFORM_MIN_UNIQUE_SHARE * length(f) || continue
+            k = excess_kurtosis(f)
+            if maybe_flat(k)
+                res = uniform_on_round_bounds(view(v, rows))
+                if is_hit(res) && !is_bin(v, rows)
+                    add_subset_hit!(hits, Dict{String,Any}("column" => c), res, label)
+                end
+            end
+            (flat(k) || c in flat_overall) || push!(eligible, (c, v, sv))
+        end
+
+        found = Vector{Float64}[]     # ratios reported for this subset
+        found_hits = Dict{String,Any}[]
+        for (i, (a, va, sa)) in enumerate(eligible), (j, (b, vb, sb)) in enumerate(eligible)
+            i == j && continue
+            n, k = ratio_kurtosis(sa, sb)
+            n >= UNIFORM_MIN_N && !maybe_flat(k) && continue
+            r = [positive_ratio(va[q], vb[q]) for q in rows]
+            res = uniform_on_round_bounds(r)
+            is_hit(res) || continue
+            any(((x, y),) -> proportional(r, [positive_ratio(x[q], y[q]) for q in rows]), known) && continue
+            twin = findfirst(f -> proportional(r, f), found)
+            if !isnothing(twin)
+                alias = "$a / $b"
+                h = found_hits[twin]
+                (alias in h["aliases"] || alias == "$(h["numerator"]) / $(h["denominator"])") || push!(h["aliases"], alias)
+                continue
+            end
+            is_bin(positive_ratio.(va, vb), rows) && continue
+            h = add_subset_hit!(hits, Dict{String,Any}("numerator" => a, "denominator" => b), res, label)
+            push!(found, r)
+            push!(found_hits, h)
+        end
+    end
+    return (hits = hits, n_subsets = length(subsets), n_tested = length(tested))
+end
+
+positive_ratio(x::Float64, y::Float64) = (x > 0 && y > 0) ? x / y : NaN
+
+"""
+    round_bounds_chance(res) -> Float64
+
+Rough chance that a sample with arbitrary bounds would match bounds as round
+as `res.lo` and `res.hi`: for each, the tolerance used to find it relative to
+the spacing of numbers with as few digits. Small for `U(0.1, 0.15)` on 5,000
+rows, near 1 for `U(0.18, 0.66)` on 500. A bound within the tolerance of 0
+counts as 0. The spacing is the one on the sample's side of the bound: 0.1,
+not 1, for an upper bound of 1.
+"""
+function round_bounds_chance(res::NamedTuple)
+    slack = ROUND_SLACK_GAPS * (res.hi - res.lo) / res.n
+    return prod(((res.lo, nextfloat(res.lo)), (res.hi, prevfloat(res.hi)))) do (b, inside)
+        abs(b) <= slack && return ROUND_SLACK_GAPS / res.n
+        sig = findfirst(s -> round(b; sigdigits = s) == b, 1:6)
+        isnothing(sig) && return 1.0
+        return min(1.0, slack / exp10(floor(Int, log10(abs(inside))) - sig + 1))
+    end
+end
+
+"""
+Add the finding `what` (its column names) in the subset `label` to `hits`, or
+only the label if it was found in a larger subset before. Returns the hit.
+"""
+function add_subset_hit!(hits::Vector{Dict{String,Any}}, what::Dict{String,Any}, res::NamedTuple, label::String)
+    is_same(h) = all(k -> get(h, k, nothing) == get(what, k, nothing), ("column", "numerator", "denominator")) ||
+                 (haskey(what, "numerator") && "$(what["numerator"]) / $(what["denominator"])" in h["aliases"])
+    i = findfirst(is_same, hits)
+    if !isnothing(i)
+        push!(hits[i]["other_subsets"], label)
+        return hits[i]
+    end
+    push!(hits, merge(what, Dict{String,Any}(
+        "subset" => label, "other_subsets" => String[], "aliases" => String[],
+        "n" => res.n, "lo" => res.lo, "hi" => res.hi, "sig" => res.sig,
+        "ks" => res.ks, "kurtosis" => res.kurtosis,
+    )))
+    return hits[end]
+end
+
+"""
+    proportional(r, ref; rtol = 1e-3) -> Bool
+
+Whether `r` is a constant multiple of `ref` on the rows where both are
+finite, which must be at least 90% of the finite rows of `r`.
+"""
+function proportional(r::Vector{Float64}, ref::Vector{Float64}; rtol::Real = 1e-3)
+    n, both, scale = 0, 0, NaN
+    for (x, y) in zip(r, ref)
+        isfinite(x) || continue
+        n += 1
+        isfinite(y) || continue
+        both += 1
+        q = x / y
+        isnan(scale) && (scale = q)
+        abs(q / scale - 1) <= rtol || return false
+    end
+    return both >= 0.9 * n && both > 0
+end
+
+"""
+    is_bin(v, rows) -> Bool
+
+Whether `rows` looks like a bin cut from `v` itself: no value of the other
+rows lies inside the range `v` has on `rows`, and the nearest one is close
+(5% of the range) to it. Separate draws per group leave a gap or overlap.
+"""
+function is_bin(v::Vector{Float64}, rows::Vector{Int})
+    lo, hi = extrema(q -> isfinite(v[q]) ? v[q] : NaN, Iterators.filter(q -> isfinite(v[q]), rows))
+    inside = falses(length(v))
+    inside[rows] .= true
+    nearest = Inf
+    for (i, x) in enumerate(v)
+        (inside[i] || !isfinite(x)) && continue
+        lo < x < hi && return false
+        nearest = min(nearest, x <= lo ? lo - x : x - hi)
+    end
+    return nearest <= 0.05 * (hi - lo)
 end
 
 """
@@ -1079,6 +1289,9 @@ function data_plausibility_audit(
             result["uniform_columns"] = ucols
             result["uniform_ratios"] = uniform_ratios(data; skip = collect(keys(ucols)))
             result["additive_draws"] = rounded_additive_draws(data)
+            sub = subset_draws(data; columns = collect(keys(ucols)), ratios = result["uniform_ratios"])
+            result["subset_draws"] = sub.hits
+            result["n_subsets"], result["n_subsets_tested"] = sub.n_subsets, sub.n_tested
         end
 
         for (col, stats) in cs
@@ -1219,7 +1432,8 @@ end
 
 The synthetic-draw part of `report-data-plausibility.md`: columns and
 column ratios uniform between round bounds (`uniform_columns`,
-`uniform_ratios`) and whole-number columns equal to another column plus a
+`uniform_ratios`), also within subsets of rows (`subset_draws`), and
+whole-number columns equal to another column plus a
 rounded uniform draw (`rounded_additive_draws`), with the screen's blind
 spots stated so that "none found" is not read as "no random draws".
 """
@@ -1234,8 +1448,10 @@ function render_uniform_section(io::IO, file_results::Dict)
     Each hit below is consistent with such a draw. It is not proof: ask
     the authors how the variable was built. Declared, legitimate draws stored
     in the data (treatment assignment, tie-breaks, simulation inputs) flag
-    too: check the README before raising it. This screen does **not** catch
-    draws applied to a subset of rows, normal or other non-uniform draws,
+    too: check the README before raising it. Columns and ratios are also
+    tested within each group of rows that share one value of a column with at
+    most $SUBSET_MAX_LEVELS values (treated or not, year). This screen does **not** catch
+    draws applied to any other subset of rows, normal or other non-uniform draws,
     sums of draws, additive noise in columns that are not whole numbers, or
     per-unit values repeated across panel years. Columns with fewer than
     $UNIFORM_MIN_N values ($ADDITIVE_MIN_N for the additive test) are not tested.
@@ -1254,6 +1470,19 @@ function render_uniform_section(io::IO, file_results::Dict)
             alias = isempty(h["aliases"]) ? "" : "; same ratio as " * join(("`$a`" for a in h["aliases"]), ", ")
             println(io, "- `$f` ratio `$(h["numerator"]) / $(h["denominator"])` ~ U($(fmt(h["lo"])), $(fmt(h["hi"]))) " *
                         "(n = $(h["n"]), √n·KS = $(round(h["ks"], digits = 2))$alias)")
+        end
+        for h in get(r, "subset_draws", [])
+            any_hit = true
+            what = haskey(h, "column") ? "column `$(h["column"])`" : "ratio `$(h["numerator"]) / $(h["denominator"])`"
+            alias = isempty(h["aliases"]) ? "" : "; same up to scale: " * join(("`$a`" for a in h["aliases"]), ", ")
+            others = h["other_subsets"]
+            also = isempty(others) ? "" : "; also where " * join(("`$o`" for o in first(others, 5)), ", ") *
+                                          (length(others) > 5 ? " and $(length(others) - 5) more" : "")
+            println(io, "- `$f` $what, only where `$(h["subset"])`, ~ U($(fmt(h["lo"])), $(fmt(h["hi"]))) " *
+                        "(n = $(h["n"]), √n·KS = $(round(h["ks"], digits = 2))$alias$also)")
+        end
+        if get(r, "n_subsets", 0) > get(r, "n_subsets_tested", 0)
+            println(io, "- `$f`: only the $(r["n_subsets_tested"]) largest of $(r["n_subsets"]) row subsets were tested")
         end
         for h in get(r, "additive_draws", [])
             any_hit = true
