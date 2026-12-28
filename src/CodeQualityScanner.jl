@@ -66,8 +66,8 @@ function _check_missing_seed(files_by_lang::Dict{String,Vector{String}},
         seed_cfg    = get(lang_cfg, "seed_calls", nothing)
         (isnothing(trigger_cfg) || isnothing(seed_cfg)) && continue
 
-        trigger_pats = trigger_cfg["patterns"]
-        seed_pats    = seed_cfg["patterns"]
+        trigger_pats = [Regex(p, "i") for p in trigger_cfg["patterns"]]
+        seed_pats    = [Regex(p, "i") for p in seed_cfg["patterns"]]
 
         # Collect all trigger matches across the package
         trigger_hits = Tuple{String,Int,String}[]   # (file, lineno, line)
@@ -75,7 +75,7 @@ function _check_missing_seed(files_by_lang::Dict{String,Vector{String}},
             isfile(f) || continue
             for (i, line) in enumerate(eachline(f))
                 for pat in trigger_pats
-                    if occursin(Regex(pat, "i"), line)
+                    if occursin(pat, line)
                         push!(trigger_hits, (f, i, strip(line)))
                         break
                     end
@@ -92,7 +92,7 @@ function _check_missing_seed(files_by_lang::Dict{String,Vector{String}},
             seed_found && break
             for line in eachline(f)
                 for pat in seed_pats
-                    if occursin(Regex(pat, "i"), line)
+                    if occursin(pat, line)
                         seed_found = true
                         break
                     end

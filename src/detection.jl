@@ -19,22 +19,39 @@ struct PIIMatch
 end
 
 """
+    pii_patterns(search_terms::Vector{String}; strict::Bool=false)
+
+Compile each PII term to its regex, as `(term, regex)` pairs for `find_pii_terms`.
+
+Do this once per file, not per line: compiled regexes hold JIT memory outside
+Julia's heap that is only freed on garbage collection, so compiling in the inner
+loop gets slower and slower as dead ones pile up.
+"""
+pii_patterns(search_terms::Vector{String}; strict::Bool=false) =
+    [(term, Regex(strict ? "\\b$(term)\\b" : term, "i")) for term in search_terms]
+
+"""
     find_pii_terms(text::String, search_terms::Vector{String}; strict::Bool=false)
+    find_pii_terms(text::String, patterns::Vector{Tuple{String,Regex}}; strict::Bool=false)
 
 Search for PII terms in text string.
 
 # Arguments
 - `text::String`: Text to search
 - `search_terms::Vector{String}`: List of PII terms to search for
+- `patterns`: the same terms precompiled with `pii_patterns` (same `strict`), for use in loops
 - `strict::Bool=false`: If true, use word boundary matching
 
 # Returns
 - `Vector{String}`: List of matched terms
 """
-function find_pii_terms(text::String, search_terms::Vector{String}; strict::Bool=false)::Vector{String}
+find_pii_terms(text::String, search_terms::Vector{String}; strict::Bool=false) =
+    find_pii_terms(text, pii_patterns(search_terms; strict); strict)
+
+function find_pii_terms(text::String, patterns::Vector{Tuple{String,Regex}}; strict::Bool=false)::Vector{String}
     matched = String[]
     
-    for term in search_terms
+    for (term, pattern) in patterns
         if strict
             # Special cases for variable naming in code: treat underscores as word boundaries
             # Handle both "name" and "first_name" as separate words in code context
@@ -43,12 +60,12 @@ function find_pii_terms(text::String, search_terms::Vector{String}; strict::Bool
             # Check if the term matches any word exactly (case insensitive)
             if any(lowercase(word) == lowercase(term) for word in words) ||
                # Also check with standard word boundaries for regular text
-               occursin(Regex("\\b$(term)\\b", "i"), text)
+               occursin(pattern, text)
                 push!(matched, term)
             end
         else
             # Non-strict mode: match substrings anywhere
-            if occursin(Regex(term, "i"), text)
+            if occursin(pattern, text)
                 push!(matched, term)
             end
         end
@@ -110,6 +127,7 @@ function scan_data_file(filepath::String;
     
     # All PII search in Julia
     search_terms = isempty(custom_terms) ? DEFAULT_PII_TERMS : [DEFAULT_PII_TERMS..., custom_terms...]
+    patterns = pii_patterns(search_terms; strict)
     
     for k in var_names
         var_name = k
@@ -121,7 +139,7 @@ function scan_data_file(filepath::String;
         matched_terms = String[]
         
         # Check variable name
-        append!(matched_terms, find_pii_terms(var_name, search_terms, strict=strict))
+        append!(matched_terms, find_pii_terms(var_name, patterns, strict=strict))
         
         # Check variable label if it exists
         if !isnothing(var_label) && !ismissing(var_label)
@@ -132,7 +150,7 @@ function scan_data_file(filepath::String;
                     $(var_label)
                 """
             else
-                append!(matched_terms, find_pii_terms(var_label, search_terms, strict=strict))
+                append!(matched_terms, find_pii_terms(var_label, patterns, strict=strict))
             end
         end
         
@@ -175,6 +193,7 @@ function scan_code_file(filepath::String;
                        custom_terms::Vector{String}=String[])::Vector{PIIMatch}
     matches = PIIMatch[]
     search_terms = isempty(custom_terms) ? DEFAULT_PII_TERMS : [DEFAULT_PII_TERMS..., custom_terms...]
+    patterns = pii_patterns(search_terms; strict)
     
     # Check if file is valid before attempting to open
     if !isfile(filepath)
@@ -192,7 +211,7 @@ function scan_code_file(filepath::String;
                     continue
                 end
                 
-                matched_in_line = find_pii_terms(line, search_terms, strict=strict)
+                matched_in_line = find_pii_terms(line, patterns, strict=strict)
                 
                 if !isempty(matched_in_line)
                     push!(matches, PIIMatch(
