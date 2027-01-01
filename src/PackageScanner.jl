@@ -24,6 +24,7 @@ using TOML
 # Harness-neutral LLM stage prototype (additive; no production caller changes)
 include("stage_schema.jl")
 include("stage_api.jl")
+include("omp_backend.jl")
 
 # PII Scanning modules
 include("constants.jl")
@@ -46,6 +47,7 @@ include("latex_extraction.jl")
 include("claims_extraction.jl")
 include("crosscheck.jl")
 include("provenance.jl")
+include("stage_prototypes.jl")
 include("precheck.jl")
 include("zip.jl")
 include("runner_update.jl")
