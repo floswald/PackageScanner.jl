@@ -21,6 +21,10 @@ using SHA
 using TestItems
 using TOML
 
+# Harness-neutral LLM stage prototype (additive; no production caller changes)
+include("stage_schema.jl")
+include("stage_api.jl")
+
 # PII Scanning modules
 include("constants.jl")
 include("data-loading.jl")
