@@ -2,8 +2,9 @@
 #
 # This file is additive: no existing Claude caller is changed. The command
 # uses an isolated, untrusted-project, read-only headless configuration. It is
-# not an OS sandbox; deployment must provide filesystem/network isolation for
-# hostile replication packages.
+# not an OS sandbox or network firewall; deployment must provide
+# filesystem/network isolation for hostile replication packages. In particular,
+# omp's `--offline` only restricts auxiliary calls to the active provider.
 
 struct OmpBackend <: AbstractStageBackend
     executable::String
@@ -18,10 +19,7 @@ struct OmpBackend <: AbstractStageBackend
         harness_version::String,
     )
         isempty(strip(executable)) && throw(ArgumentError("omp executable must not be empty"))
-        model_parts = split(model, '/'; limit=2)
-        (length(model_parts) == 2 && all(part -> !isempty(part), model_parts) && count(==('/'), model) == 1) ||
-            throw(ArgumentError("omp model must be fully qualified as provider/model"))
-        any(isspace, model) && throw(ArgumentError("omp model must not contain whitespace"))
+        _validate_provider_model(model)
         new(executable, model, profile, harness_version)
     end
 end
@@ -60,8 +58,9 @@ end
     build_omp_cmd(backend, request, schema_path, workdir)
 
 Build the headless omp command without invoking a shell. `workdir` is an
-empty temporary directory outside the scanned project. The prompt remains a
-single argument, and no command or environment is included in later errors.
+empty temporary directory outside the scanned project. The prompt is sent over
+stdin by `_run_omp_process`, not exposed in argv or interpreted as a command.
+No command or environment is included in later errors.
 """
 function build_omp_cmd(
     backend::OmpBackend,
@@ -74,6 +73,9 @@ function build_omp_cmd(
         "-p",
         "--mode", "json",
         "--model", backend.model,
+        "--smol", backend.model,
+        "--slow", backend.model,
+        "--plan", backend.model,
         "--thinking", string(request.thinking),
         "--output-schema", String(schema_path),
         "--output-schema-mode", "strict",
@@ -87,8 +89,10 @@ function build_omp_cmd(
         "--no-skills",
         "--no-extensions",
         "--no-lsp",
+        "--no-pty",
         "--no-judge",
         "--no-spotlight",
+        "--no-prewalk",
         "--offline",
         "--approval-mode", "always-ask",
         "--no-tools",
@@ -105,7 +109,6 @@ function build_omp_cmd(
     for root in request.roots
         push!(args, "--add-dir", root)
     end
-    push!(args, request.prompt)
     return Cmd(args)
 end
 
@@ -114,37 +117,88 @@ function _omp_error(::OmpBackend, request::StageRequest, kind::Symbol, message::
 end
 
 # Keep error reports useful without copying credentials or arbitrary output
-# into reports. In particular, never include the Cmd (which contains prompt
-# text) or the child environment.
+# into reports. In particular, never include the Cmd or the child environment.
 function _safe_omp_detail(stderr::AbstractString)
     isempty(strip(stderr)) && return "no stderr output"
-    detail = replace(String(stderr), r"\r\n?" => "\n")
-    detail = replace(detail, r"(?i)(api[_-]?key|token|authorization|secret)[^\n]*" => "[redacted]")
-    detail = replace(detail, r"://[^\s]+@" => "://[redacted]@")
-    return first(strip(detail), 2000)
+    # Do not try to enumerate every credential format or copy package text into
+    # an exception. The raw stream remains only in the temporary workdir.
+    return "stderr suppressed to protect credentials and package contents"
 end
 
-function _run_omp_process(cmd::Cmd, timeout_s::Real, workdir::AbstractString)
+function _omp_failure_kind(exit_code::Int, stderr::AbstractString)
+    exit_code == 2 && return :invalid_request
+    exit_code == 3 && return :cost_limit
+    exit_code == 4 && return :invalid_output
+    text = String(stderr)
+    occursin(r"(?i)(max-time|timed?\s*out|timeout|deadline)", text) && return :timeout
+    occursin(r"(?i)(authentication|unauthorized|invalid[^\n]*(api[_ -]?key|token)|no (model|credential)|credential|login|api[_ -]?key)", text) && return :authentication
+    occursin(r"(?i)(permission|approval|denied|refused|not allowed)", text) && return :tool_denied
+    return :backend_failure
+end
+
+# Start a dedicated process group on Unix and SIGKILL the whole group. This is
+# deliberately immediate: an ephemeral stage must not trust a child to shut
+# down gracefully, and a child ignoring SIGTERM must not defeat the deadline.
+function _kill_omp_process(proc, process_group)
+    proc === nothing && return nothing
+    if Sys.isunix() && process_group !== nothing
+        try
+            status = ccall(:kill, Cint, (Cint, Cint), -Cint(process_group), Base.SIGKILL)
+            status == 0 && return nothing
+        catch
+            # Fall back to signaling the direct child below.
+        end
+    end
+    if process_running(proc)
+        try
+            kill(proc, Base.SIGKILL)
+        catch
+            # Preserve the original execution error during best-effort cleanup.
+        end
+    end
+    return nothing
+end
+
+function _run_omp_process(cmd::Cmd, timeout_s::Real, workdir::AbstractString, prompt::AbstractString)
     stdout_path = joinpath(workdir, "omp.stdout")
     stderr_path = joinpath(workdir, "omp.stderr")
-    stdout_io = open(stdout_path, "w")
-    stderr_io = open(stderr_path, "w")
+    stdin_io = IOBuffer(String(prompt))
+    stdout_io = nothing
+    stderr_io = nothing
     proc = nothing
+    process_group = Ref{Union{Int,Nothing}}(nothing)
     timer = nothing
-    timed_out = Ref(false)
+    timed_out = Threads.Atomic{Bool}(false)
+    completed = false
     try
-        proc = open(pipeline(ignorestatus(cmd), stdin=devnull, stdout=stdout_io, stderr=stderr_io))
+        stdout_io = open(stdout_path, "w")
+        stderr_io = open(stderr_path, "w")
+        launch_cmd = Cmd(cmd; ignorestatus=true, detach=Sys.isunix())
+        proc = open(pipeline(launch_cmd, stdin=stdin_io, stdout=stdout_io, stderr=stderr_io))
+        if Sys.isunix()
+            process_group[] = Base.Libc.getpid(proc)
+        end
         timer = Timer(Float64(timeout_s)) do _
-            if process_running(proc)
+            if proc !== nothing && process_running(proc)
                 timed_out[] = true
-                kill(proc)
+                _kill_omp_process(proc, process_group[])
             end
         end
         wait(proc)
+        completed = true
     finally
         timer === nothing || close(timer)
-        close(stdout_io)
-        close(stderr_io)
+        if !completed && proc !== nothing
+            _kill_omp_process(proc, process_group[])
+            try
+                wait(proc)
+            catch
+                # Do not replace the exception that triggered cleanup.
+            end
+        end
+        close(stdin_io)
+        stdout_io === nothing || close(stdout_io)
+        stderr_io === nothing || close(stderr_io)
     end
     exit_code = proc.exitcode === nothing ? -1 : Int(proc.exitcode)
     return (
@@ -165,6 +219,7 @@ function _parse_omp_events(backend::OmpBackend, request::StageRequest, stdout::A
             throw(_omp_error(backend, request, :invalid_output, "omp returned invalid JSON on output line $line_number"))
         end
         parsed isa AbstractDict || throw(_omp_error(backend, request, :invalid_output, "omp output line $line_number is not an object"))
+        get(parsed, "type", nothing) isa AbstractString || throw(_omp_error(backend, request, :invalid_output, "omp output line $line_number has no event type"))
         push!(events, parsed)
     end
     return events
@@ -173,38 +228,82 @@ end
 function _assert_no_omp_fallback(backend::OmpBackend, request::StageRequest, events::Vector{Any})
     fallback_events = Set(["model_changed", "retry_fallback_applied", "retry_fallback_succeeded"])
     expected_provider, expected_model = split(backend.model, '/'; limit=2)
+    identified = false
     for event in events
         event_type = get(event, "type", "")
-        if event_type in fallback_events
+        if event_type in fallback_events || occursin("fallback", event_type)
             throw(_omp_error(backend, request, :capability_mismatch, "omp reported a model fallback or model change"))
         end
         event_type == "message_end" || continue
-        message = get(event, "message", Dict{String,Any}())
-        message isa AbstractDict && get(message, "role", "") == "assistant" || continue
+        message = get(event, "message", nothing)
+        message isa AbstractDict || throw(_omp_error(backend, request, :invalid_output, "omp returned a malformed message event"))
+        get(message, "role", "") == "assistant" || continue
         provider = get(message, "provider", nothing)
         model = get(message, "model", nothing)
-        if provider !== nothing || model !== nothing
-            provider == expected_provider && model == expected_model ||
-                throw(_omp_error(backend, request, :capability_mismatch, "omp reported a different provider/model than requested"))
+        provider == expected_provider && model == expected_model ||
+            throw(_omp_error(backend, request, :capability_mismatch, "omp assistant message did not confirm the requested provider/model"))
+        identified = true
+    end
+    identified || throw(_omp_error(backend, request, :capability_mismatch, "omp returned no assistant provider/model identity"))
+    return nothing
+end
+
+function _assert_omp_tools(backend::OmpBackend, request::StageRequest, events::Vector{Any})
+    allowed = Set(string.(request.tools))
+    push!(allowed, "yield") # added automatically by --output-schema
+    for event in events
+        event_type = get(event, "type", "")
+        event_type in ("tool_execution_start", "tool_execution_end") || continue
+        tool_name = get(event, "toolName", nothing)
+        tool_name isa AbstractString || throw(_omp_error(backend, request, :invalid_output, "omp returned a tool event without a name"))
+        tool_name in allowed || throw(_omp_error(backend, request, :tool_denied, "omp attempted a tool outside the request allowlist"))
+        if haskey(event, "isError") && !(event["isError"] isa Bool)
+            throw(_omp_error(backend, request, :invalid_output, "omp returned a malformed tool error flag"))
+        end
+        if event_type == "tool_execution_end" && get(event, "isError", false) === true && tool_name != "yield"
+            # Inspect locally for classification only; never copy tool output into
+            # the exception, since it can contain package contents or credentials.
+            denied = occursin(r"(?i)(permission|approval|denied|refused|not allowed)", JSON.json(event))
+            kind = denied ? :tool_denied : :backend_failure
+            throw(_omp_error(backend, request, kind, "omp read-only tool call failed"; retryable=!denied))
         end
     end
     return nothing
 end
 
 function _omp_yield_data(backend::OmpBackend, request::StageRequest, events::Vector{Any})
-    for event in Iterators.reverse(events)
-        get(event, "type", "") == "tool_execution_end" || continue
-        get(event, "toolName", "") == "yield" || continue
+    yields = Any[]
+    for event in events
+        if get(event, "type", "") == "tool_execution_end" && get(event, "toolName", "") == "yield"
+            push!(yields, event)
+        end
+    end
+    isempty(yields) && throw(_omp_error(backend, request, :invalid_output, "omp ended without a structured yield"))
+
+    successful = Any[]
+    for event in yields
         get(event, "isError", true) === false || continue
-        result = get(event, "result", Dict{String,Any}())
-        result isa AbstractDict || continue
-        details = get(result, "details", Dict{String,Any}())
-        details isa AbstractDict && get(details, "status", "") == "success" || continue
+        result = get(event, "result", nothing)
+        result isa AbstractDict || throw(_omp_error(backend, request, :invalid_output, "omp yield had no result object"))
+        details = get(result, "details", nothing)
+        details isa AbstractDict && get(details, "status", "") == "success" ||
+            throw(_omp_error(backend, request, :invalid_output, "omp yield did not report success"))
         data = get(details, "data", nothing)
         data isa AbstractDict || throw(_omp_error(backend, request, :invalid_output, "omp yield did not contain one structured object"))
-        return Dict{String,Any}(data)
+        push!(successful, Dict{String,Any}(data))
     end
-    throw(_omp_error(backend, request, :invalid_output, "omp ended without a successful structured yield"))
+    length(successful) == 1 || throw(_omp_error(backend, request, :invalid_output, "omp returned ambiguous structured yields"))
+    get(yields[end], "isError", true) === false ||
+        throw(_omp_error(backend, request, :invalid_output, "omp ended with a failed structured yield"))
+    return only(successful)
+end
+
+function _omp_attempt_count(events::Vector{Any})
+    yield_attempts = count(events) do event
+        get(event, "type", "") == "tool_execution_end" && get(event, "toolName", "") == "yield"
+    end
+    provider_retries = count(event -> get(event, "type", "") == "auto_retry_start", events)
+    return max(1, yield_attempts + provider_retries)
 end
 
 # omp reports one usage object per assistant message. `turn_end` and
@@ -234,7 +333,14 @@ function _omp_usage_and_cost(events::Vector{Any})
             push!(seen_response_ids, response_id)
         end
         usage = get(message, "usage", nothing)
-        usage isa AbstractDict || continue
+        if !(usage isa AbstractDict)
+            input_known = false
+            output_known = false
+            cached_known = false
+            total_known = false
+            cost_known = false
+            continue
+        end
         found_usage = true
 
         value = get(usage, "input", nothing)
@@ -296,31 +402,30 @@ function execute_stage_impl(backend::OmpBackend, request::StageRequest)
         schema_path = joinpath(workdir, "stage-schema.json")
         write(schema_path, JSON.json(request.schema))
         cmd = build_omp_cmd(backend, request, schema_path, workdir)
-        completed = _run_omp_process(cmd, request.timeout_seconds, workdir)
+        completed = _run_omp_process(cmd, request.timeout_seconds, workdir, request.prompt)
 
         if completed.timed_out
             throw(_omp_error(backend, request, :timeout, "omp timed out after $(request.timeout_seconds) s and was killed"; retryable=true))
         end
         if completed.exit_code != 0
-            kind = completed.exit_code == 2 ? :invalid_request :
-                completed.exit_code == 3 ? :cost_limit :
-                completed.exit_code == 4 ? :invalid_output : :backend_failure
+            kind = _omp_failure_kind(completed.exit_code, completed.stderr)
             detail = _safe_omp_detail(completed.stderr)
             throw(_omp_error(
                 backend,
                 request,
                 kind,
                 "omp exited with status $(completed.exit_code): $detail";
-                retryable=kind == :backend_failure,
+                retryable=kind in (:backend_failure, :timeout),
                 exit_code=completed.exit_code,
             ))
         end
 
         events = _parse_omp_events(backend, request, completed.stdout)
         _assert_no_omp_fallback(backend, request, events)
+        _assert_omp_tools(backend, request, events)
         data = _omp_yield_data(backend, request, events)
         usage, cost = _omp_usage_and_cost(events)
-        metadata = ExecutionMetadata(backend_metadata(backend), request)
+        metadata = ExecutionMetadata(backend_metadata(backend), request; attempts=_omp_attempt_count(events))
         return StageResult(
             data,
             usage === nothing ? TokenUsage() : usage,

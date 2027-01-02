@@ -7,23 +7,28 @@
         caps::BackendCapabilities
         metadata::BackendMetadata
         data::Dict{String,Any}
-        failure::Union{String,Nothing}
+        failure::Any
+        usage::TokenUsage
+        attempts::Int
     end
 
     capabilities(backend::FakeStageBackend) = backend.caps
     backend_metadata(backend::FakeStageBackend) = backend.metadata
 
     function execute_stage_impl(backend::FakeStageBackend, request::StageRequest)
-        backend.failure === nothing || error(backend.failure)
+        if backend.failure !== nothing
+            backend.failure isa Exception && throw(backend.failure)
+            error(backend.failure)
+        end
         return StageResult(
             backend.data,
-            TokenUsage(),
+            backend.usage,
             missing,
-            ExecutionMetadata(backend.metadata, request),
+            ExecutionMetadata(backend.metadata, request; attempts=backend.attempts),
         )
     end
 
-    function fake_stage_backend(data; caps=nothing, metadata=nothing, failure=nothing)
+    function fake_stage_backend(data; caps=nothing, metadata=nothing, failure=nothing, usage=TokenUsage(), attempts=1)
         if caps === nothing
             caps = BackendCapabilities(
                 true, [:read, :glob, :grep],
@@ -34,8 +39,18 @@
         if metadata === nothing
             metadata = BackendMetadata(1, "fake", "1", "fake/model")
         end
-        return FakeStageBackend(caps, metadata, Dict{String,Any}(data), failure)
+        return FakeStageBackend(caps, metadata, Dict{String,Any}(data), failure, usage, attempts)
     end
+
+    struct BrokenMetadataBackend <: AbstractStageBackend end
+    backend_metadata(::BrokenMetadataBackend) = error("token=metadata-do-not-leak")
+    capabilities(::BrokenMetadataBackend) = error("capabilities must not be called")
+    execute_stage_impl(::BrokenMetadataBackend, ::StageRequest) = error("execution must not be called")
+
+    struct BrokenCapabilitiesBackend <: AbstractStageBackend end
+    backend_metadata(::BrokenCapabilitiesBackend) = BackendMetadata(1, "fake", "1", "fake/model")
+    capabilities(::BrokenCapabilitiesBackend) = error("token=capabilities-do-not-leak")
+    execute_stage_impl(::BrokenCapabilitiesBackend, ::StageRequest) = error("execution must not be called")
 
     function fake_request(;
         schema=Dict{String,Any}("type" => "object"),
@@ -207,4 +222,107 @@ end
     @test err isa PackageScanner.StageExecutionError
     @test err.kind == :backend_failure
     @test !occursin("do-not-leak", sprint(showerror, err))
+
+    typed_failure = PackageScanner.StageExecutionError(
+        :backend_failure, "fake", :test, "token=typed-do-not-leak"; retryable=true, exit_code=7,
+    )
+    typed_err = captured_error() do
+        PackageScanner.execute_stage(fake_stage_backend(Dict{String,Any}(); failure=typed_failure), fake_request())
+    end
+    @test typed_err isa PackageScanner.StageExecutionError
+    @test typed_err.kind == :backend_failure
+    @test typed_err.retryable
+    @test typed_err.exit_code == 7
+    @test !occursin("typed-do-not-leak", sprint(showerror, typed_err))
+
+    metadata_err = captured_error() do
+        PackageScanner.execute_stage(BrokenMetadataBackend(), fake_request())
+    end
+    @test metadata_err isa PackageScanner.StageExecutionError
+    @test metadata_err.kind == :backend_failure
+    @test !occursin("metadata-do-not-leak", sprint(showerror, metadata_err))
+
+    capabilities_err = captured_error() do
+        PackageScanner.execute_stage(BrokenCapabilitiesBackend(), fake_request())
+    end
+    @test capabilities_err isa PackageScanner.StageExecutionError
+    @test capabilities_err.kind == :backend_failure
+    @test !occursin("capabilities-do-not-leak", sprint(showerror, capabilities_err))
+end
+
+@testitem "stage schema declarations are rejected before backend dispatch" setup = [StageAPIFixtures] begin
+    using PackageScanner
+    absent_property = Dict{String,Any}(
+        "type" => "object",
+        "properties" => Dict{String,Any}(
+            "optional" => Dict{String,Any}("type" => "string", "format" => "email"),
+        ),
+    )
+    err = captured_error() do
+        PackageScanner.execute_stage(
+            fake_stage_backend(Dict{String,Any}(); failure="backend must not launch"),
+            fake_request(schema=absent_property),
+        )
+    end
+    @test err isa PackageScanner.StageExecutionError
+    @test err.kind == :invalid_request
+
+    @test_throws PackageScanner.StageSchemaError PackageScanner.validate_stage_data(
+        Any[],
+        Dict{String,Any}("type" => "array", "items" => Dict{String,Any}("anyOf" => Any[Dict{String,Any}("type" => "string")])),
+    )
+    @test_throws PackageScanner.StageSchemaError PackageScanner.validate_stage_data(
+        "x", Dict{String,Any}("type" => Any["string", 42]),
+    )
+    @test_throws PackageScanner.StageSchemaError PackageScanner.validate_stage_data(
+        1, Dict{String,Any}("type" => "number", "minLength" => -1),
+    )
+end
+
+@testitem "stage JSON validation rejects non-finite numbers and normalizes null equality" setup = [StageAPIFixtures] begin
+    using PackageScanner
+    schema = Dict{String,Any}(
+        "type" => "object",
+        "properties" => Dict{String,Any}("value" => Dict{String,Any}("type" => "number")),
+    )
+    for value in (NaN, Inf, -Inf)
+        @test_throws PackageScanner.StageSchemaError PackageScanner.validate_stage_data(
+            Dict{String,Any}("value" => value), schema,
+        )
+    end
+
+    nullable_enum = Dict{String,Any}("type" => ["string", "null"], "enum" => Any["x", nothing])
+    @test PackageScanner.validate_stage_data(missing, nullable_enum) === nothing
+    @test_throws PackageScanner.StageSchemaError PackageScanner.validate_stage_data(
+        Any[nothing, missing], Dict{String,Any}("type" => "array", "uniqueItems" => true),
+    )
+end
+
+@testitem "stage requests isolate mutable inputs and reject negative usage" setup = [StageAPIFixtures] begin
+    using PackageScanner
+    mktempdir() do dir
+        nested = Dict{String,Any}("type" => "string")
+        schema = Dict{String,Any}("properties" => Dict{String,Any}("value" => nested))
+        roots = [dir]
+        tools = [:read]
+        request = StageRequest(
+            stage=:test, prompt="prompt", schema=schema, roots=roots, tools=tools,
+        )
+        push!(roots, dir)
+        push!(tools, :write)
+        nested["type"] = "integer"
+        @test request.roots == [dir]
+        @test request.tools == [:read]
+        @test request.schema["properties"]["value"]["type"] == "string"
+    end
+
+    backend = fake_stage_backend(Dict{String,Any}(); usage=TokenUsage(input_tokens=-1))
+    err = captured_error() do
+        PackageScanner.execute_stage(backend, fake_request())
+    end
+    @test err isa PackageScanner.StageExecutionError
+    @test err.kind == :invalid_output
+
+    @test_throws ArgumentError BackendMetadata(1, "fake", "1", "")
+    @test_throws ArgumentError BackendMetadata(1, "fake", "1", "unqualified")
 end

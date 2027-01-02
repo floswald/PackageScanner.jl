@@ -19,11 +19,26 @@ struct BackendCapabilities
     supports_roots::Bool
 end
 
+function _validate_provider_model(model::AbstractString)
+    model_parts = split(model, '/'; limit=2)
+    (length(model_parts) == 2 && all(part -> !isempty(part), model_parts) && count(==('/'), model) == 1) ||
+        throw(ArgumentError("model must be fully qualified as provider/model"))
+    any(isspace, model) && throw(ArgumentError("model must not contain whitespace"))
+    return String(model)
+end
+
 struct BackendMetadata
     api_version::Int
     harness::String
     harness_version::String
     model::String
+
+    function BackendMetadata(api_version::Int, harness::String, harness_version::String, model::String)
+        isempty(strip(harness)) && throw(ArgumentError("backend harness must not be empty"))
+        isempty(strip(harness_version)) && throw(ArgumentError("backend harness version must not be empty"))
+        _validate_provider_model(model)
+        new(api_version, harness, harness_version, model)
+    end
 end
 
 struct StageRequest
@@ -60,7 +75,18 @@ struct StageRequest
             isfinite(max_cost_usd) && max_cost_usd > 0 ||
                 throw(ArgumentError("max_cost_usd must be finite and positive or nothing"))
         end
-        new(stage, prompt, schema, roots, tools, thinking, timeout_seconds, max_cost_usd, allow_auxiliary_models)
+        # Do not let callers mutate validated request fields after construction.
+        new(
+            stage,
+            prompt,
+            deepcopy(schema),
+            String[root for root in roots],
+            Symbol[tool for tool in tools],
+            thinking,
+            timeout_seconds,
+            max_cost_usd,
+            allow_auxiliary_models,
+        )
     end
 end
 
@@ -178,6 +204,11 @@ capabilities(::AbstractStageBackend) = error("backend must implement capabilitie
 backend_metadata(::AbstractStageBackend) = error("backend must implement backend_metadata")
 execute_stage_impl(::AbstractStageBackend, ::StageRequest) = error("backend must implement execute_stage_impl")
 
+const _STAGE_ERROR_KINDS = Set([
+    :authentication, :capability_mismatch, :timeout, :cost_limit,
+    :invalid_request, :invalid_output, :tool_denied, :backend_failure,
+])
+
 function _request_error(backend::BackendMetadata, request::StageRequest, message::AbstractString)
     return StageExecutionError(:invalid_request, backend.harness, request.stage, message)
 end
@@ -189,7 +220,27 @@ end
 function _validate_stage_request(backend::AbstractStageBackend, request::StageRequest, metadata::BackendMetadata)
     metadata.api_version == STAGE_API_VERSION ||
         throw(_capability_error(metadata, request, "backend uses an unsupported stage API version"))
-    caps = capabilities(backend)
+    try
+        validate_stage_schema(request.schema)
+    catch err
+        err isa StageSchemaError && throw(_request_error(metadata, request, "invalid stage schema: $(err.message)"))
+        rethrow()
+    end
+    caps = try
+        capabilities(backend)
+    catch err
+        err isa InterruptException && rethrow()
+        throw(StageExecutionError(
+            :backend_failure,
+            metadata.harness,
+            request.stage,
+            "backend capability discovery raised $(typeof(err))";
+            retryable=true,
+        ))
+    end
+    caps isa BackendCapabilities || throw(StageExecutionError(
+        :backend_failure, metadata.harness, request.stage, "backend returned invalid capabilities"; retryable=true,
+    ))
     caps.structured_output || throw(_capability_error(metadata, request, "backend does not support structured output"))
     all(tool -> tool in caps.tools, request.tools) ||
         throw(_capability_error(metadata, request, "backend does not support all requested tools"))
@@ -218,6 +269,12 @@ function _validate_stage_result(result, request::StageRequest, backend::BackendM
         throw(StageExecutionError(:invalid_output, backend.harness, request.stage, "result prompt/schema hashes do not match request"))
     metadata.attempts >= 1 ||
         throw(StageExecutionError(:invalid_output, backend.harness, request.stage, "result attempts must be positive"))
+    for field in (:input_tokens, :output_tokens, :cached_input_tokens, :total_tokens)
+        value = getfield(result.usage, field)
+        if !ismissing(value) && value < 0
+            throw(StageExecutionError(:invalid_output, backend.harness, request.stage, "result token usage must be non-negative or missing"))
+        end
+    end
     if !request.allow_auxiliary_models && !isempty(metadata.auxiliary_models)
         throw(StageExecutionError(:capability_mismatch, backend.harness, request.stage, "result used auxiliary models"))
     end
@@ -228,6 +285,46 @@ function _validate_stage_result(result, request::StageRequest, backend::BackendM
     return nothing
 end
 
+function _metadata_for_request(backend::AbstractStageBackend, request::StageRequest)
+    try
+        metadata = backend_metadata(backend)
+        metadata isa BackendMetadata || throw(ArgumentError("backend metadata has the wrong type"))
+        return metadata
+    catch err
+        err isa InterruptException && rethrow()
+        throw(StageExecutionError(
+            :backend_failure,
+            "unknown",
+            request.stage,
+            "backend metadata discovery raised $(typeof(err))";
+            retryable=true,
+        ))
+    end
+end
+
+function _sanitize_backend_error(err, metadata::BackendMetadata, request::StageRequest)
+    if err isa StageExecutionError
+        kind = err.kind in _STAGE_ERROR_KINDS ? err.kind : :backend_failure
+        return StageExecutionError(
+            kind,
+            metadata.harness,
+            request.stage,
+            "backend reported $kind";
+            retryable=err.retryable,
+            exit_code=err.exit_code,
+        )
+    elseif err isa StageSchemaError
+        return StageExecutionError(:invalid_output, metadata.harness, request.stage, "backend returned schema-invalid output")
+    end
+    return StageExecutionError(
+        :backend_failure,
+        metadata.harness,
+        request.stage,
+        "backend raised $(typeof(err))";
+        retryable=true,
+    )
+end
+
 """
     execute_stage(backend, request)
 
@@ -236,21 +333,33 @@ implementations provide `execute_stage_impl`; callers should use this function
 so request capabilities, result identity, and JSON Schema are always checked.
 """
 function execute_stage(backend::AbstractStageBackend, request::StageRequest)
-    metadata = backend_metadata(backend)
-    _validate_stage_request(backend, request, metadata)
+    metadata = _metadata_for_request(backend, request)
+    try
+        _validate_stage_request(backend, request, metadata)
+    catch err
+        err isa InterruptException && rethrow()
+        err isa StageExecutionError && rethrow()
+        throw(StageExecutionError(
+            :backend_failure,
+            metadata.harness,
+            request.stage,
+            "backend request validation raised $(typeof(err))";
+            retryable=true,
+        ))
+    end
     result = try
         execute_stage_impl(backend, request)
     catch err
-        err isa StageExecutionError && rethrow()
-        err isa StageSchemaError && throw(StageExecutionError(:invalid_output, metadata.harness, request.stage, sprint(showerror, err)))
-        throw(StageExecutionError(:backend_failure, metadata.harness, request.stage, "backend raised $(typeof(err))"; retryable=true))
+        err isa InterruptException && rethrow()
+        throw(_sanitize_backend_error(err, metadata, request))
     end
     try
         _validate_stage_result(result, request, metadata)
     catch err
+        err isa InterruptException && rethrow()
         err isa StageExecutionError && rethrow()
         err isa StageSchemaError && throw(StageExecutionError(:invalid_output, metadata.harness, request.stage, sprint(showerror, err)))
-        rethrow()
+        throw(StageExecutionError(:invalid_output, metadata.harness, request.stage, "backend result validation raised $(typeof(err))"))
     end
     return result
 end

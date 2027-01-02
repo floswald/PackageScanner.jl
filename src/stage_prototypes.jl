@@ -125,7 +125,18 @@ function run_stage_claims(backend::AbstractStageBackend, paper_text_path::Abstra
     return execute_stage(backend, claims_stage_request(paper_text_path; kwargs...))
 end
 
+function _validate_claims_shape(claims)
+    claims isa AbstractDict || throw(ArgumentError("crosscheck claims must be a JSON object"))
+    for key in ("data_sources", "tables", "figures")
+        if haskey(claims, key) && !(claims[key] isa AbstractVector)
+            throw(ArgumentError("crosscheck claims field `$key` must be an array"))
+        end
+    end
+    return nothing
+end
+
 function _claims_count(claims::AbstractDict)
+    _validate_claims_shape(claims)
     return sum(length(get(claims, key, [])) for key in ("data_sources", "tables", "figures"))
 end
 
@@ -151,6 +162,7 @@ function run_stage_crosscheck(backend::AbstractStageBackend, bundle_dir::Abstrac
     claims_path = joinpath(path, "claims.json")
     isfile(claims_path) || throw(ArgumentError("crosscheck claims file does not exist: $claims_path"))
     claims = JSON.parse(read(claims_path, String))
+    _validate_claims_shape(claims)
     result = execute_stage(backend, crosscheck_stage_request(path; kwargs...))
     _check_crosscheck_result(result, claims)
     return result

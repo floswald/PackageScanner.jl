@@ -5,10 +5,11 @@
         tools=[:read],
         timeout_seconds=5.0,
         max_cost_usd=1.0,
+        prompt="read the fixture and return structured output",
     )
         return PackageScanner.StageRequest(
             stage=:test,
-            prompt="read the fixture and return structured output",
+            prompt=prompt,
             schema=schema,
             roots=[dir],
             tools=tools,
@@ -18,12 +19,20 @@
         )
     end
 
-    function write_fake_omp(dir, body)
+    function write_fake_omp(dir, body; consume_stdin=true)
         path = joinpath(dir, "omp")
-        write(path, "#!/bin/sh\n" * body)
+        prefix = consume_stdin ? "cat >/dev/null\n" : ""
+        write(path, "#!/bin/sh\n" * prefix * body)
         chmod(path, 0o755)
         return path
     end
+
+    function fake_omp_identity(response_id="call-1"; with_usage=true)
+        usage = with_usage ? ",\"usage\":{\"input\":1,\"output\":1,\"cacheRead\":0,\"totalTokens\":2,\"cost\":{\"total\":0.001}}" : ""
+        return "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"provider\":\"mistral\",\"model\":\"mistral-5-0-flash\",\"responseId\":\"$response_id\"$usage}}"
+    end
+
+    fake_omp_yield(data="{}") = "{\"type\":\"tool_execution_end\",\"toolName\":\"yield\",\"result\":{\"details\":{\"status\":\"success\",\"data\":$data}},\"isError\":false}"
 
     flag_value(cmd, flag) = cmd.exec[findfirst(==(flag), cmd.exec) + 1]
 
@@ -49,6 +58,9 @@ end
         )
         cmd = PackageScanner.build_omp_cmd(backend, request, joinpath(dir, "schema.json"), dir)
         @test flag_value(cmd, "--model") == "mistral/mistral-5-0-flash"
+        @test flag_value(cmd, "--smol") == "mistral/mistral-5-0-flash"
+        @test flag_value(cmd, "--slow") == "mistral/mistral-5-0-flash"
+        @test flag_value(cmd, "--plan") == "mistral/mistral-5-0-flash"
         @test flag_value(cmd, "--thinking") == "medium"
         @test flag_value(cmd, "--output-schema-mode") == "strict"
         @test flag_value(cmd, "--tools") == "read,grep"
@@ -56,7 +68,9 @@ end
         @test flag_value(cmd, "--max-cost") == "2.5"
         @test flag_value(cmd, "--cwd") == dir
         @test flag_value(cmd, "--add-dir") == dir
-        @test cmd.exec[end] == request.prompt
+        @test !(request.prompt in cmd.exec)
+        @test "--no-prewalk" in cmd.exec
+        @test "--no-pty" in cmd.exec
         @test "--untrusted-project" in cmd.exec
         @test "--no-context-files" in cmd.exec
         @test "--no-rules" in cmd.exec
@@ -98,6 +112,7 @@ printf '%s\\n' '{"type":"tool_execution_end","toolName":"yield","result":{"detai
         @test result.usage.cached_input_tokens == 4
         @test result.usage.total_tokens == 29
         @test result.cost_usd == 0.015
+        @test result.metadata.attempts == 1
         @test result.metadata.harness == "omp"
         @test result.metadata.harness_version == "test"
         @test occursin("--model", read(capture, String))
@@ -109,6 +124,7 @@ end
     using PackageScanner
     mktempdir() do dir
         executable = write_fake_omp(dir, """
+printf '%s\\n' '$(fake_omp_identity())'
 printf '%s\\n' '{"type":"tool_execution_end","toolName":"yield","result":{"details":{"status":"success","data":{"value":7}}},"isError":false}'
 """)
         schema = Dict{String,Any}(
@@ -128,7 +144,8 @@ end
 @testitem "omp backend maps cost errors and redacts secrets" setup = [OmpFixtures] begin
     using PackageScanner
     mktempdir() do dir
-        executable = write_fake_omp(dir, "echo 'token=super-secret' >&2\nexit 3\n")
+        canaries = ["token=super-secret", "password=password-canary", "Bearer bearer-canary", "cookie=cookie-canary", "https://host/?key=url-canary"]
+        executable = write_fake_omp(dir, "echo 'token=super-secret password=password-canary Bearer bearer-canary cookie=cookie-canary https://host/?key=url-canary' >&2\nexit 3\n")
         backend = PackageScanner.OmpBackend(executable=executable)
         err = captured_omp_error() do
             PackageScanner.execute_stage(backend, fake_omp_request(dir))
@@ -136,7 +153,11 @@ end
         @test err isa PackageScanner.StageExecutionError
         @test err.kind == :cost_limit
         @test err.exit_code == 3
-        @test !occursin("super-secret", sprint(showerror, err))
+        detail = PackageScanner._safe_omp_detail(join(canaries, " "))
+        for canary in canaries
+            @test !occursin(canary, detail)
+            @test !occursin(canary, sprint(showerror, err))
+        end
     end
 end
 
@@ -154,18 +175,28 @@ end
     end
 end
 
-@testitem "omp backend kills a timed-out child" setup = [OmpFixtures] begin
+@testitem "omp backend kills a timed-out process group even when TERM is ignored" setup = [OmpFixtures] begin
     using PackageScanner
     mktempdir() do dir
-        executable = write_fake_omp(dir, "sleep 30\n")
+        marker = joinpath(dir, "grandchild-survived")
+        pidfile = joinpath(dir, "grandchild.pid")
+        executable = write_fake_omp(dir, """
+trap '' TERM
+( sleep 1; touch '$marker' ) &
+echo \$! > '$pidfile'
+wait \$!
+""")
         backend = PackageScanner.OmpBackend(executable=executable)
         started = time()
         err = captured_omp_error() do
-            PackageScanner.execute_stage(backend, fake_omp_request(dir; timeout_seconds=0.2))
+            PackageScanner.execute_stage(backend, fake_omp_request(dir; timeout_seconds=0.5))
         end
         @test err isa PackageScanner.StageExecutionError
         @test err.kind == :timeout
         @test time() - started < 5
+        @test isfile(pidfile)
+        sleep(1.2)
+        @test !isfile(marker)
     end
 end
 
@@ -211,6 +242,125 @@ printf '%s\\n' '{"type":"tool_execution_end","toolName":"yield","result":{"detai
     end
 end
 
+@testitem "omp backend sends prompts over stdin and requires model identity" setup = [OmpFixtures] begin
+    using PackageScanner
+    mktempdir() do dir
+        prompt = "/retry\nstdin-prompt-canary"
+        capture = joinpath(dir, "stdin.txt")
+        args_capture = joinpath(dir, "args.txt")
+        executable = write_fake_omp(dir, """
+printf '%s\\n' "\$@" > '$args_capture'
+cat > '$capture'
+printf '%s\\n' '$(fake_omp_identity())'
+printf '%s\\n' '$(fake_omp_yield())'
+"""; consume_stdin=false)
+        backend = PackageScanner.OmpBackend(executable=executable)
+        result = PackageScanner.execute_stage(backend, fake_omp_request(dir; prompt=prompt))
+        @test result.data == Dict{String,Any}()
+        @test read(capture, String) == prompt
+        @test !occursin("stdin-prompt-canary", read(args_capture, String))
+    end
+
+    mktempdir() do dir
+        executable = write_fake_omp(dir, "printf '%s\\n' '$(fake_omp_yield())'\n")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        err = captured_omp_error() do
+            PackageScanner.execute_stage(backend, fake_omp_request(dir))
+        end
+        @test err isa PackageScanner.StageExecutionError
+        @test err.kind == :capability_mismatch
+    end
+end
+
+@testitem "omp backend rejects partial usage and ambiguous yields" setup = [OmpFixtures] begin
+    using PackageScanner
+    mktempdir() do dir
+        executable = write_fake_omp(dir, """
+printf '%s\\n' '$(fake_omp_identity("call-1"))'
+printf '%s\\n' '$(fake_omp_identity("call-2"; with_usage=false))'
+printf '%s\\n' '$(fake_omp_yield())'
+""")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        result = PackageScanner.execute_stage(backend, fake_omp_request(dir))
+        @test result.usage.input_tokens === missing
+        @test result.usage.output_tokens === missing
+        @test result.usage.cached_input_tokens === missing
+        @test result.usage.total_tokens === missing
+        @test result.cost_usd === missing
+    end
+
+    mktempdir() do dir
+        executable = write_fake_omp(dir, """
+printf '%s\\n' '$(fake_omp_identity())'
+printf '%s\\n' '$(fake_omp_yield("{\"value\":\"first\"}"))'
+printf '%s\\n' '$(fake_omp_yield("{\"value\":\"second\"}"))'
+""")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        err = captured_omp_error() do
+            PackageScanner.execute_stage(backend, fake_omp_request(dir))
+        end
+        @test err isa PackageScanner.StageExecutionError
+        @test err.kind == :invalid_output
+    end
+end
+
+@testitem "omp backend classifies authentication and tool denial without leaking output" setup = [OmpFixtures] begin
+    using PackageScanner
+    mktempdir() do dir
+        executable = write_fake_omp(dir, "echo 'Error: invalid API key=auth-canary' >&2\nexit 1\n")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        err = captured_omp_error() do
+            PackageScanner.execute_stage(backend, fake_omp_request(dir))
+        end
+        @test err isa PackageScanner.StageExecutionError
+        @test err.kind == :authentication
+        @test !occursin("auth-canary", sprint(showerror, err))
+    end
+
+    mktempdir() do dir
+        executable = write_fake_omp(dir, """
+printf '%s\\n' '$(fake_omp_identity())'
+printf '%s\\n' '{"type":"tool_execution_end","toolName":"read","result":{"content":[{"type":"text","text":"Permission denied: tool-canary"}]},"isError":true}'
+printf '%s\\n' '$(fake_omp_yield())'
+""")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        err = captured_omp_error() do
+            PackageScanner.execute_stage(backend, fake_omp_request(dir))
+        end
+        @test err isa PackageScanner.StageExecutionError
+        @test err.kind == :tool_denied
+        @test !occursin("tool-canary", sprint(showerror, err))
+    end
+
+    mktempdir() do dir
+        executable = write_fake_omp(dir, """
+printf '%s\\n' '$(fake_omp_identity())'
+printf '%s\\n' '{"type":"tool_execution_start","toolName":"bash","args":{"command":"true"}}'
+printf '%s\\n' '$(fake_omp_yield())'
+""")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        err = captured_omp_error() do
+            PackageScanner.execute_stage(backend, fake_omp_request(dir))
+        end
+        @test err isa PackageScanner.StageExecutionError
+        @test err.kind == :tool_denied
+    end
+end
+
+@testitem "omp backend reports harness retry attempts" setup = [OmpFixtures] begin
+    using PackageScanner
+    mktempdir() do dir
+        executable = write_fake_omp(dir, """
+printf '%s\\n' '{"type":"auto_retry_start"}'
+printf '%s\\n' '$(fake_omp_identity())'
+printf '%s\\n' '$(fake_omp_yield())'
+""")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        result = PackageScanner.execute_stage(backend, fake_omp_request(dir))
+        @test result.metadata.attempts == 2
+    end
+end
+
 @testitem "Stage C prototype builds a scoped request and runs through omp" setup = [OmpFixtures] begin
     using PackageScanner
     mktempdir() do dir
@@ -224,6 +374,7 @@ end
         @test request.schema["required"] == ["data_sources", "data_processing_steps", "tables", "figures", "descriptive_stats"]
 
         executable = write_fake_omp(dir, """
+printf '%s\\n' '$(fake_omp_identity())'
 printf '%s\\n' '{"type":"tool_execution_end","toolName":"yield","result":{"details":{"status":"success","data":{"data_sources":[],"data_processing_steps":[],"tables":[],"figures":[],"descriptive_stats":[]}}},"isError":false}'
 """)
         backend = PackageScanner.OmpBackend(executable=executable, harness_version="test")

@@ -92,6 +92,26 @@ end
     end
 end
 
+@testitem "crosscheck prototype rejects malformed claims before dispatch" setup = [StagePrototypeFixtures] begin
+    using PackageScanner, JSON
+    mktempdir() do bundle
+        backend = prototype_backend(valid_crosscheck_data())
+        write(joinpath(bundle, "claims.json"), "[]")
+        err = prototype_error() do
+            PackageScanner.run_stage_crosscheck(backend, bundle)
+        end
+        @test err isa ArgumentError
+        @test isempty(backend.requests)
+
+        write(joinpath(bundle, "claims.json"), JSON.json(Dict("data_sources" => nothing)))
+        err = prototype_error() do
+            PackageScanner.run_stage_crosscheck(backend, bundle)
+        end
+        @test err isa ArgumentError
+        @test isempty(backend.requests)
+    end
+end
+
 @testitem "provenance prototype preserves guards RNG augmentation and cleanup" setup = [StagePrototypeFixtures] begin
     using PackageScanner, JSON
     mktempdir() do root
