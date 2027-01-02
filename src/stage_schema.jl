@@ -31,6 +31,8 @@ _is_json_number(value) = value isa Real && !(value isa Bool) && isfinite(value)
 function _json_equal(left, right)
     if _is_json_null(left) || _is_json_null(right)
         return _is_json_null(left) && _is_json_null(right)
+    elseif _is_json_number(left) && _is_json_number(right)
+        return left == right
     elseif left isa AbstractDict && right isa AbstractDict
         length(left) == length(right) || return false
         return all(keys(left)) do key
@@ -250,7 +252,9 @@ function _schema_errors(value, schema, path::String)
         for key in keys(value)
             haskey(properties, key) && continue
             if additional === false
-                push!(errors, "$path: additional property `$key` is not allowed")
+                # The key came from backend data, not from the trusted schema;
+                # do not echo it into an exception where it could be a secret.
+                push!(errors, "$path: additional property is not allowed")
             elseif additional isa AbstractDict
                 append!(errors, _schema_errors(value[key], additional, "$path.$key"))
             elseif additional !== true

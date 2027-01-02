@@ -296,6 +296,19 @@ end
     @test_throws PackageScanner.StageSchemaError PackageScanner.validate_stage_data(
         Any[nothing, missing], Dict{String,Any}("type" => "array", "uniqueItems" => true),
     )
+    @test PackageScanner.validate_stage_data(
+        1, Dict{String,Any}("type" => "number", "enum" => Any[1.0]),
+    ) === nothing
+
+    secret_key = "token=extra-property-do-not-leak"
+    err = captured_error() do
+        PackageScanner.validate_stage_data(
+            Dict{String,Any}(secret_key => "value"),
+            Dict{String,Any}("type" => "object", "additionalProperties" => false),
+        )
+    end
+    @test err isa PackageScanner.StageSchemaError
+    @test !occursin("extra-property-do-not-leak", sprint(showerror, err))
 end
 
 @testitem "stage requests isolate mutable inputs and reject negative usage" setup = [StageAPIFixtures] begin

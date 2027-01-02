@@ -188,12 +188,16 @@ function _run_omp_process(cmd::Cmd, timeout_s::Real, workdir::AbstractString, pr
         completed = true
     finally
         timer === nothing || close(timer)
-        if !completed && proc !== nothing
+        if proc !== nothing
+            # The stage owns the whole group, including children orphaned by a
+            # normally exiting leader. No background work outlives this call.
             _kill_omp_process(proc, process_group[])
-            try
-                wait(proc)
-            catch
-                # Do not replace the exception that triggered cleanup.
+            if !completed
+                try
+                    wait(proc)
+                catch
+                    # Do not replace the exception that triggered cleanup.
+                end
             end
         end
         close(stdin_io)
@@ -391,6 +395,11 @@ function _omp_usage_and_cost(events::Vector{Any})
     return usage, total_cost
 end
 
+function _omp_path_inside(path::AbstractString, root::AbstractString)
+    relative = relpath(realpath(path), realpath(root))
+    return !isabspath(relative) && !in("..", splitpath(relative))
+end
+
 function execute_stage_impl(backend::OmpBackend, request::StageRequest)
     request.allow_auxiliary_models && throw(_omp_error(
         backend,
@@ -399,6 +408,12 @@ function execute_stage_impl(backend::OmpBackend, request::StageRequest)
         "the omp prototype does not permit auxiliary model calls",
     ))
     return mktempdir() do workdir
+        any(root -> _omp_path_inside(workdir, root), request.roots) && throw(_omp_error(
+            backend,
+            request,
+            :invalid_request,
+            "omp temporary workdir must be outside every stage root",
+        ))
         schema_path = joinpath(workdir, "stage-schema.json")
         write(schema_path, JSON.json(request.schema))
         cmd = build_omp_cmd(backend, request, schema_path, workdir)

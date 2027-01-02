@@ -200,6 +200,40 @@ wait \$!
     end
 end
 
+@testitem "omp backend cleans up grandchildren after normal leader exit" setup = [OmpFixtures] begin
+    using PackageScanner
+    mktempdir() do dir
+        marker = joinpath(dir, "normal-grandchild-survived")
+        executable = write_fake_omp(dir, """
+( sleep 1; touch '$marker' ) &
+printf '%s\\n' '$(fake_omp_identity())'
+printf '%s\\n' '$(fake_omp_yield())'
+""")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        result = PackageScanner.execute_stage(backend, fake_omp_request(dir))
+        @test result.data == Dict{String,Any}()
+        sleep(1.2)
+        @test !isfile(marker)
+    end
+end
+
+@testitem "omp backend rejects a temporary workdir inside granted roots" setup = [OmpFixtures] begin
+    using PackageScanner
+    mktempdir() do dir
+        marker = joinpath(dir, "launched")
+        executable = write_fake_omp(dir, "touch '$marker'\n")
+        backend = PackageScanner.OmpBackend(executable=executable)
+        withenv("TMPDIR" => dir) do
+            err = captured_omp_error() do
+                PackageScanner.execute_stage(backend, fake_omp_request(dir))
+            end
+            @test err isa PackageScanner.StageExecutionError
+            @test err.kind == :invalid_request
+        end
+        @test !isfile(marker)
+    end
+end
+
 @testitem "omp backend rejects malformed output and model fallback" setup = [OmpFixtures] begin
     using PackageScanner
     mktempdir() do dir
