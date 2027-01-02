@@ -31,6 +31,8 @@ _is_json_number(value) = value isa Real && !(value isa Bool) && isfinite(value)
 function _json_equal(left, right)
     if _is_json_null(left) || _is_json_null(right)
         return _is_json_null(left) && _is_json_null(right)
+    elseif left isa Bool || right isa Bool
+        return left === right
     elseif _is_json_number(left) && _is_json_number(right)
         return left == right
     elseif left isa AbstractDict && right isa AbstractDict
@@ -256,7 +258,8 @@ function _schema_errors(value, schema, path::String)
                 # do not echo it into an exception where it could be a secret.
                 push!(errors, "$path: additional property is not allowed")
             elseif additional isa AbstractDict
-                append!(errors, _schema_errors(value[key], additional, "$path.$key"))
+                # Keep untrusted instance keys out of nested error paths too.
+                append!(errors, _schema_errors(value[key], additional, "$path.<additionalProperties>"))
             elseif additional !== true
                 push!(errors, "$path: additionalProperties must be boolean or an object")
             end
